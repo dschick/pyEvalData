@@ -35,6 +35,7 @@ dependencies = [
     "xrayutilities",
     "h5py>=3.0",
     "nexusformat",
+    "tabulate",
 ]
 
 [dependency-groups]
