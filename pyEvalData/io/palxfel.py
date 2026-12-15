@@ -89,9 +89,10 @@ class PalH5(Source):
     """
     def __init__(self, name, file_name, file_path, follow_links=False, **kwargs):
         # must be set before super().__init__, which already calls update()
-        self.name = name
         self.follow_links = follow_links
         super().__init__(file_name, file_path, **kwargs)
+        # Source.__init__ sets name to file_name, so set it afterwards
+        self.name = name
 
     def parse_raw(self):
         """parse_raw
