@@ -29,6 +29,7 @@ import nexusformat.nexus as nxs
 import xarray as xr
 
 from .. import config
+from ..helpers import repr_html, repr_text, short_repr
 from .scan import Scan
 
 __all__ = ['Source']
@@ -110,6 +111,45 @@ class Source(object):
 
         # update from the source
         self.update()
+
+    def _repr_parts(self, max_scans=10):
+        numbers = sorted(self.__dict__.get('scan_dict', {}).keys())
+        if len(numbers) > 0:
+            scans = '{:d} (#{:d} to #{:d})'.format(len(numbers), int(numbers[0]),
+                                                  int(numbers[-1]))
+        else:
+            scans = '0'
+        info = [['file', path.join(self.file_path, self.file_name)],
+                ['scans', scans]]
+        if self.use_nexus:
+            nexus = path.join(self.nexus_file_path, self.nexus_file_name)
+            info.append(['nexus file', nexus + ('' if self.nexus_file_exists else ' (missing)')])
+        for key in ['use_nexus', 'read_all_data', 'read_and_forget', 'update_before_read',
+                    'force_overwrite']:
+            info.append([key, str(getattr(self, key))])
+        # the first and last scans
+        if len(numbers) > max_scans:
+            shown = numbers[:max_scans//2] + [None] + numbers[-max_scans//2:]
+        else:
+            shown = numbers
+        rows = []
+        for number in shown:
+            if number is None:
+                rows.append(['\u2026', '', '', ''])
+                continue
+            meta = self.scan_dict[number].meta
+            rows.append([str(int(number)), short_repr(meta.get('cmd', ''), 60),
+                         str(meta.get('date', '')), str(meta.get('time', ''))])
+        return [(None, info, None), ('scans', rows, ['number', 'cmd', 'date', 'time'])]
+
+    def _repr_header(self):
+        return '{:s}: {:s}'.format(type(self).__name__, str(self.name))
+
+    def __repr__(self):
+        return repr_text(self._repr_header(), self._repr_parts())
+
+    def _repr_html_(self):
+        return repr_html(self._repr_header(), self._repr_parts())
 
     def __getattr__(self, attr):
         """__getattr__

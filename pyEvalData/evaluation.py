@@ -30,12 +30,12 @@ import lmfit as lf
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
-from tabulate import tabulate
 from uncertainties import unumpy
 
 from . import config
-from .helpers import bin_data, eval_expression, resolve_counter_name, traverse_counters
-from .result import Result
+from .helpers import (bin_data, eval_expression, repr_html, repr_text, resolve_counter_name,
+                      short_repr, traverse_counters)
+from .result import FitResult, Result
 
 __all__ = ['Evaluation', 'Scans', 'Sequence']
 
@@ -188,6 +188,29 @@ class Evaluation:
         self.propagate_errors = True
         self.apply_data_filter = False
         self.data_filters = ['evaluatable statement']
+
+    def _repr_parts(self):
+        source = '{:s} \'{:s}\''.format(type(self.source).__name__, str(self.source.name))
+        info = [['source', source],
+                ['xcol', self.xcol],
+                ['clist', short_repr(self.clist)],
+                ['t0', short_repr(self.t0)],
+                ['statistic_type', self.statistic_type],
+                ['propagate_errors', str(self.propagate_errors)],
+                ['apply_data_filter', str(self.apply_data_filter)],
+                ['data_filters', short_repr(self.data_filters)]]
+        if len(self.custom_counters) > 0:
+            info.append(['custom_counters', short_repr(self.custom_counters)])
+        if len(self.ignore_keys) > 0:
+            info.append(['ignore_keys', short_repr(self.ignore_keys)])
+        cdef = [[name, definition] for name, definition in self.cdef.items()]
+        return [(None, info, None), ('counter definitions (cdef)', cdef, ['name', 'definition'])]
+
+    def __repr__(self):
+        return repr_text('Evaluation', self._repr_parts())
+
+    def _repr_html_(self):
+        return repr_html('Evaluation', self._repr_parts())
 
     @property
     def clist(self):
@@ -1128,8 +1151,8 @@ class Scans(Result):
             res['fit'] = out
             results.append(res)
 
-        self.fit_result = Result('fit result: ' + self.title,
-                                 dataset=_fit_results_to_dataset(clist, results))
+        self.fit_result = FitResult('fit result: ' + self.title,
+                                    dataset=_fit_results_to_dataset(clist, results))
 
         if report == 1:
             self.print_fit_report(full=False)
@@ -1232,7 +1255,13 @@ class Scans(Result):
         """
         if self.fit_result is None:
             return
-        _print_fit_tables(self.fit_result._ds, ['counter'], full=full)
+        self.fit_result.print_report(full=full)
+
+    def _info(self):
+        info = super()._info()
+        fit = 'none' if self._fit_result is None else ', '.join(self._fit_result.model_names)
+        info.append(['fit', fit])
+        return info
 
     @property
     def fit_result(self):
@@ -1413,8 +1442,8 @@ class Sequence(Result):
             return None
         ds = xr.concat([res._ds for res in results], dim='sequence', join='outer',
                        combine_attrs='drop')
-        return Result('fit result: ' + self.title,
-                      dataset=ds.assign_coords(self._sequence_coords()))
+        return FitResult('fit result: ' + self.title,
+                         dataset=ds.assign_coords(self._sequence_coords()))
 
     @property
     def fit_results(self):
@@ -1473,7 +1502,21 @@ class Sequence(Result):
         res = self.fit_result
         if res is None:
             return
-        _print_fit_tables(res._ds, ['label', 'counter'], full=full)
+        res.print_report(full=full)
+
+    def _info(self):
+        info = super()._info()
+        info.append(['elements', str(len(self.scans_list))])
+        info.append(['labels', short_repr(self.label_texts)])
+        if any(scans._fit_result is None for scans in self.scans_list):
+            fit = 'none'
+        else:
+            names = []
+            for scans in self.scans_list:
+                names.extend(n for n in scans._fit_result.model_names if n not in names)
+            fit = ', '.join(names)
+        info.append(['fit', fit])
+        return info
 
 
 def _fit_results_to_dataset(counters, results):
@@ -1492,40 +1535,13 @@ def _fit_results_to_dataset(counters, results):
     return xr.Dataset(data_vars, coords={'counter': list(counters)})
 
 
-def _param_names(res):
-    """Return the names of the fit parameters of a fit result dataset."""
-    names = []
-    for fit in np.ravel(res['fit'].values):
-        if fit is not None:
-            names.extend(name for name in fit.params if name not in names)
-    return names
-
-
-def _print_fit_tables(res, index, full=False):
-    """Print the fit results as table, rows given by the coordinates ``index``."""
-    pnames = _param_names(res)
-    stacked = res.stack(row=[dim for dim in res['fit'].dims])
-    headers = index + pnames
-    tables = []
-    for i in range(stacked.sizes['row']):
-        row = stacked.isel(row=i)
-        tables.append([str(row[key].item()) for key in index]
-                      + [float(row[pname]) for pname in pnames])
-    if full:
-        for table, fit in zip(tables, stacked['fit'].values):
-            print(tabulate([table], headers=headers, tablefmt='fancy_grid'))
-            print(fit.fit_report())
-    else:
-        print(tabulate(tables, headers=headers, tablefmt='fancy_grid'))
-
-
 def _legacy_fit_dict(res):
     """Convert a fit result to the legacy (< v2.0.0) fit result dict."""
     if res is None:
         return None
+    pnames = res.param_names
     res = res._ds
     legacy = {}
-    pnames = _param_names(res)
     for counter in res['counter'].values:
         r = res.sel(counter=counter)
         legacy[counter] = {}

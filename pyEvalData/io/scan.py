@@ -28,7 +28,7 @@ import numpy as np
 import xarray as xr
 
 from .. import config
-from ..helpers import data_to_dataset
+from ..helpers import data_to_dataset, repr_html, repr_text, short_repr
 
 __all__ = ['Scan']
 
@@ -104,6 +104,36 @@ class Scan:
         if attr in meta.get('init_mopo', {}):
             return meta['init_mopo'][attr]
         raise AttributeError('\'{:s}\' has no attribute \'{:s}\''.format(__name__, attr))
+
+    def _repr_parts(self):
+        info = []
+        for key in ['cmd', 'user', 'date', 'time', 'int_time']:
+            value = self.meta.get(key, '')
+            if value is not None and str(value) != '':
+                info.append([key, short_repr(value)])
+        if self._data is None:
+            info.append(['data', 'not loaded'])
+        else:
+            info.append(['points', str(self._data.sizes.get('point', 0))])
+            for name, names in [('scalar data', self.scalar_data_names),
+                                ('1d data', self.oned_data_names),
+                                ('2d data', self.twod_data_names)]:
+                if len(names) > 0:
+                    info.append([name, '{:d}: {:s}'.format(len(names), short_repr(names))])
+        init_mopo = self.meta.get('init_mopo', {}) or {}
+        if len(init_mopo) > 0:
+            info.append(['init_mopo', '{:d}: {:s}'.format(len(init_mopo),
+                                                          short_repr(init_mopo))])
+        return [(None, info, None)]
+
+    def _repr_header(self):
+        return 'Scan #{:d}'.format(int(self.number))
+
+    def __repr__(self):
+        return repr_text(self._repr_header(), self._repr_parts())
+
+    def _repr_html_(self):
+        return repr_html(self._repr_header(), self._repr_parts())
 
     def _data_names(self, ndim):
         if self._data is None:

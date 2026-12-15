@@ -22,13 +22,15 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
+import html
 import re
 from collections import Counter
 
 import numpy as np
 import xarray as xr
 from scipy.stats import binned_statistic
-from uncertainties import unumpy
+from tabulate import tabulate
+from uncertainties import ufloat, unumpy
 
 __all__ = ['edges4grid', 'bin_data', 'traverse_counters', 'resolve_counter_name',
            'col_string_to_eval_string', 'eval_expression', 'data_to_dataset']
@@ -437,3 +439,106 @@ def data_to_dataset(data, dim='point'):
     if dim not in arrays:
         coords[dim] = np.arange(length)
     return xr.Dataset(data_vars, coords=coords)
+
+
+def short_repr(value, width=80):
+    """short_repr
+
+    Short string of a value for the representation of objects: lists and
+    arrays are joined by commas, dicts as ``key: value`` pairs, and long
+    strings are truncated.
+
+    Args:
+        value: any value.
+        width (int, optional): maximum length of the string. Defaults to 80.
+
+    Returns:
+        text (str): short string of the value.
+
+    """
+    if isinstance(value, dict):
+        text = ', '.join('{}: {}'.format(key, short_repr(val, width)) for key, val in value.items())
+    elif isinstance(value, (list, tuple, np.ndarray)):
+        text = ', '.join(str(val) for val in np.ravel(value))
+    elif isinstance(value, (float, np.floating)):
+        text = '{:.6g}'.format(value)
+    else:
+        text = str(value)
+    text = ' '.join(text.split())
+    if len(text) > width:
+        text = text[:width-1] + '\u2026'
+    return text
+
+
+def format_value_error(value, error):
+    """format_value_error
+
+    Format a value with its error as ``value±error`` with two significant
+    digits of the error. Values without finite error are given with four
+    significant digits.
+
+    Args:
+        value (float): value.
+        error (float): error of the value, can be None or nan.
+
+    Returns:
+        text (str): formatted value.
+
+    """
+    value = float(value)
+    if not np.isfinite(value):
+        return str(value)
+    if error is None or not np.isfinite(error) or error <= 0:
+        return '{:.4g}'.format(value)
+    return '{:.2uP}'.format(ufloat(value, float(error)))
+
+
+def repr_text(header, parts):
+    """repr_text
+
+    Text representation of an object by a header and tables.
+
+    Args:
+        header (str): first line of the representation.
+        parts (list[tuple]): tables given as ``(caption, rows, headers)``.
+            Tables without headers are key-value lists. The caption can be
+            None.
+
+    Returns:
+        text (str): representation.
+
+    """
+    blocks = [header]
+    for caption, rows, headers in parts:
+        if len(rows) == 0:
+            continue
+        table = tabulate(rows, headers=headers or (), tablefmt='simple' if headers else 'plain',
+                         disable_numparse=True)
+        blocks.append(table if caption is None else caption + ':\n' + table)
+    return '\n\n'.join(blocks)
+
+
+def repr_html(header, parts):
+    """repr_html
+
+    HTML representation of an object by a header and tables, e.g. for
+    Jupyter notebooks, see :func:`repr_text`.
+
+    Args:
+        header (str): header of the representation.
+        parts (list[tuple]): tables given as ``(caption, rows, headers)``.
+
+    Returns:
+        html (str): representation.
+
+    """
+    blocks = ['<b>{:s}</b>'.format(html.escape(header))]
+    for caption, rows, headers in parts:
+        if len(rows) == 0:
+            continue
+        if caption is not None:
+            blocks.append('<i>{:s}</i>'.format(html.escape(caption)))
+        blocks.append(tabulate(rows, headers=headers or (), tablefmt='html',
+                               disable_numparse=True))
+    return '<div>\n' + '\n'.join(blocks) + '\n</div>'
+

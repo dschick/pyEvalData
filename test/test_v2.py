@@ -404,3 +404,37 @@ def test_plot_separate_titles(ev):
     boxes = [ax.title.get_window_extent() for ax in fig.axes]
     assert boxes[0].x1 < boxes[1].x0
     plt.close(fig)
+
+
+def test_representations(spec, ev, model):
+    mod, pars = model
+    for obj, texts in [(spec, ['Spec: sardana_spec.spec', 'scans', '6 (#1 to #6)', 'regscan']),
+                       (spec.scan1, ['Scan #1', 'cmd', 'init_mopo']),
+                       (ev, ['Evaluation', 'xcol', 'abs_mag', 'counter definitions', 'rel_mag'])]:
+        for text in texts:
+            assert text in repr(obj)
+        assert obj._repr_html_().startswith('<div>')
+    scans = ev.scans([1], xgrid=GRID)
+    assert 'fit               none' in repr(scans)
+    scans.fit(mod, pars)
+    assert 'Model(step_exp)' in repr(scans)
+    text = repr(scans.fit_result)
+    assert text.startswith('FitResult: fit result: ')
+    assert '±' in text and 'redchi' in text
+    seq = ev.sequence(SEQUENCE, xgrid=GRID, label_format='{:d} K').fit(mod, pars)
+    assert isinstance(seq.fit_result, ped.FitResult)
+    rows, headers, fits = seq.fit_result.table()
+    assert headers[:2] == ['label', 'counter'] and len(rows) == 3
+    assert rows[1][0] == '20 K'
+    assert '<table>' in seq.fit_result._repr_html_()
+    assert 'labels            10 K, 20 K, 30 K' in repr(seq)
+
+
+def test_format_value_error():
+    from pyEvalData.helpers import format_value_error, short_repr
+    assert format_value_error(1.5, 0.03) == '1.500±0.030'
+    assert format_value_error(1.5, np.nan) == '1.5'
+    assert format_value_error(1.5, None) == '1.5'
+    assert format_value_error(np.nan, 1) == 'nan'
+    assert short_repr(list(range(100)), width=10) == '0, 1, 2, …'
+    assert short_repr({'a': 1.0}) == 'a: 1'
