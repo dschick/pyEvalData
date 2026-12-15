@@ -88,9 +88,10 @@ class PalH5(Source):
 
     """
     def __init__(self, name, file_name, file_path, follow_links=False, **kwargs):
-        super().__init__(file_name, file_path, **kwargs)
+        # must be set before super().__init__, which already calls update()
         self.name = name
         self.follow_links = follow_links
+        super().__init__(file_name, file_path, **kwargs)
 
     def parse_raw(self):
         """parse_raw
@@ -110,7 +111,7 @@ class PalH5(Source):
                 try:
                     scan_number = int(sub_dir)
                 except ValueError:
-                    self.log.exception('{:s} is no scan folder - skipping'.format(sub_dir))
+                    self.log.debug('{:s} is no scan folder - skipping'.format(sub_dir))
                     continue
 
                 if (scan_number >= self.start_scan_number) and \
@@ -158,6 +159,8 @@ class PalH5(Source):
                         except OSError:
                             self.log.warning('Could not open file {:s}'.format(h5_file))
                             continue
+            # only the top level folder contains the scan folders
+            break
 
     def read_raw_scan_data(self, scan):
         """read_raw_scan_data
