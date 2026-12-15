@@ -28,6 +28,7 @@ import logging
 from .scan import Scan
 
 import os.path as path
+import numpy as np
 from numpy.core.records import fromarrays
 import nexusformat.nexus as nxs
 
@@ -324,6 +325,40 @@ class Source(object):
 
         return scans
 
+    def add_init_mopo_to_data(self, data, init_mopo):
+        """add_init_mopo_to_data
+
+        Add the initial motor positions as constant data columns, if a motor
+        is not already part of the scan data.
+
+        The PAL/NeXus readers return a 0-d record whose fields are full arrays,
+        so the motor positions are added as constant arrays of the same length.
+
+        Args:
+            data (np.recarray): scan data.
+            init_mopo (dict): initial motor positions.
+
+        Returns:
+            data (np.recarray): scan data with additional columns.
+
+        """
+        if data is None or not init_mopo:
+            return data
+        mopo_names = [x for x in init_mopo.keys() if x not in data.dtype.names]
+        if len(mopo_names) == 0:
+            return data
+        if data.ndim == 0:
+            n = np.shape(data[data.dtype.names[0]])[0]
+            new_descr = [(name, 'f4', (n,)) for name in mopo_names]
+        else:
+            new_descr = [(name, 'f4') for name in mopo_names]
+        new_arr = np.rec.array(np.empty(data.shape, dtype=data.dtype.descr + new_descr))
+        for name in data.dtype.names:
+            new_arr[name] = data[name]
+        for name in mopo_names:
+            new_arr[name] = np.asarray(init_mopo[name], dtype='f4')
+        return new_arr
+
     def get_scan_data(self, scan_number):
         """get_scan_data
 
@@ -348,6 +383,10 @@ class Source(object):
         meta = scan.meta.copy()
         if self.read_and_forget:
             scan.clear_data()
+
+        # add init_mopo to data
+        data = self.add_init_mopo_to_data(data, meta['init_mopo'])
+
         return data, meta
 
     def get_scan_list_data(self, scan_number_list):
@@ -369,8 +408,16 @@ class Source(object):
         data_list = []
         meta_list = []
         for scan in self.get_scan_list(scan_number_list):
-            data_list.append(scan.data.copy())
-            meta_list.append(scan.meta.copy())
+            if scan.data is None:
+                # e.g. same scan requested twice and cleared by read_and_forget
+                self.read_scan_data(scan)
+            data = scan.data.copy() if scan.data is not None else None
+            meta = scan.meta.copy()
+            # add init_mopo to data
+            data = self.add_init_mopo_to_data(data, meta['init_mopo'])
+
+            data_list.append(data)
+            meta_list.append(meta)
             if self.read_and_forget:
                 scan.clear_data()
         return data_list, meta_list
