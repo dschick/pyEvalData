@@ -53,8 +53,10 @@ def test_plot_scans(spec, case):
     assert_close(x, f'{case}/x')
     assert_close(xerr, f'{case}/xerr')
     assert name == str(REF[f'{case}/name'])
-    # without binning, v1 evaluated the counters in single precision of the raw data
-    rtol = 1e-6 if case == 'nobinning' else 1e-10
+    # the counters are evaluated in single precision of the raw data without binning
+    # and for numpy functions without error propagation, whose float32
+    # implementations differ in the last digit between platforms, e.g. on macOS
+    rtol = 1e-6 if case in ['nobinning', 'math_noprop'] else 1e-10
     for counter in clist:
         assert_close(y[counter], f'{case}/y/{counter}', rtol=rtol)
         assert_close(yerr[counter], f'{case}/yerr/{counter}', rtol=rtol)
