@@ -38,6 +38,20 @@ __all__ = ['Evaluation']
 __docformat__ = 'restructuredtext'
 
 
+
+def _abs_err(err):
+    """Absolute error bar sizes for matplotlib (>= 3.7 rejects negative errors).
+
+    Propagated errors of e.g. ratios of negative signals can be negative.
+    """
+    if err is None:
+        return err
+    try:
+        return np.abs(np.asarray(err, dtype=float))
+    except (TypeError, ValueError):
+        return err
+
+
 class Evaluation(object):
     """Evaluation
 
@@ -594,7 +608,7 @@ class Evaluation(object):
                 else:
                     plt.errorbar(
                         x2plot, y2plot[col], fmt=fmt, label=lt,
-                        xerr=xerr2plot, yerr=yerr2plot[col])
+                        xerr=_abs_err(xerr2plot), yerr=_abs_err(yerr2plot[col]))
 
         if not skip_plot:
             # add a legend, labels, title and set the limits and grid
@@ -1173,8 +1187,8 @@ class Evaluation(object):
                         np.min(x2plot), np.max(x2plot), 10000)
                     plot = plt.plot(x2plotFit-offsetX,
                                     out.eval(x=x2plotFit), '-', lw=2, alpha=1)
-                    plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                 yerr=yerr2plot, label=_lt, alpha=0.25, color=plot[0].get_color())
+                    plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=_abs_err(xerr2plot),
+                                 yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25, color=plot[0].get_color())
 
                     if len(parameters) > 5:
                         # move the legend outside the plot for more than
@@ -1248,8 +1262,8 @@ class Evaluation(object):
                             np.min(x2plot), np.max(x2plot), 1000)
                         ax2.plot(x2plotFit-offsetX, out.eval(x=x2plotFit),
                                  '-', lw=2, alpha=1, color=plot[0].get_color())
-                        ax2.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                     yerr=yerr2plot, label=_lt, alpha=0.25,
+                        ax2.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=_abs_err(xerr2plot),
+                                     yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25,
                                      color=plot[0].get_color())
                         plt.legend(frameon=True, loc=0, numpoints=1)
 
