@@ -133,7 +133,39 @@ htmlhelp_basename = 'pyEvalDatadoc'
 
 # -- Options for LaTeX output ------------------------------------------------
 
+# xelatex handles the unicode characters of the notebook outputs, e.g. the
+# box-drawing characters of the tables and the errors of the fit parameters
+latex_engine = 'xelatex'
+# makeindex as for pdflatex, as xindy requires the options of the Makefile
+latex_use_xindy = False
+
 latex_elements = {
+    # DejaVu Sans Mono for the box-drawing characters and superscripts
+    'fontpkg': r'''
+\setmainfont{FreeSerif}[
+  Extension      = .otf,
+  UprightFont    = *,
+  ItalicFont     = *Italic,
+  BoldFont       = *Bold,
+  BoldItalicFont = *BoldItalic
+]
+\setsansfont{FreeSans}[
+  Extension      = .otf,
+  UprightFont    = *,
+  ItalicFont     = *Oblique,
+  BoldFont       = *Bold,
+  BoldItalicFont = *BoldOblique,
+]
+\setmonofont{DejaVuSansMono}[
+  Extension      = .ttf,
+  UprightFont    = *,
+  ItalicFont     = *-Oblique,
+  BoldFont       = *-Bold,
+  BoldItalicFont = *-BoldOblique,
+  Scale          = MatchLowercase,
+]
+''',
+
     # The paper size ('letterpaper' or 'a4paper').
     #
     # 'papersize': 'letterpaper',
@@ -245,3 +277,15 @@ def patched_parse(self):
 
 GoogleDocstring._unpatched_parse = GoogleDocstring._parse
 GoogleDocstring._parse = patched_parse
+
+
+def _setup_latex_image_converters(app):
+    # convert the svg badges of the README for LaTeX only, as html supports
+    # them as they are
+    if app.builder.format == 'latex':
+        app.setup_extension('sphinxcontrib.cairosvgconverter')
+
+
+def setup(app):
+    app.connect('builder-inited', _setup_latex_image_converters)
+

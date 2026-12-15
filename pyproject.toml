@@ -57,6 +57,7 @@ docs = [
     "sphinx_copybutton",
     "myst_nb",
     "ultrafastFitFunctions",
+    "sphinxcontrib-svg2pdfconverter[CairoSVG]",
 ]
 
 [project.urls]
