@@ -42,9 +42,13 @@ The `xcol` and `clist` can be given as arguments of `scans()` and
 `sequence()` and default to the attributes of the `Evaluation` object, which
 are not altered anymore during the evaluation.
 
-Models and parameters for fits can be given per counter as `list` or `dict`
-with the counter names as keys. The given `lmfit.Parameters` are not altered,
-also not for `last_res_as_par=True`.
+Models and parameters for fits can be given per counter as `dict` with the
+counter names as keys. For sequences, a `list` provides one model or one set of
+parameters (or a `dict` per counter) for each element of the sequence, e.g.
+different start values. This also applies to `fit_scan_sequence()`: in v1, a
+`list` was interpreted as one element per counter.
+The given `lmfit.Parameters` are not altered, also not for
+`last_res_as_par=True`.
 
 ## Fixed bugs of v1
 

@@ -213,8 +213,11 @@ def test_fit_models_per_counter(ev, model):
     pars2['offset'].set(value=1)
     scans = ev.scans([1], xgrid=np.r_[-10:50:0.5]).fit(mod, {'abs_mag': pars, 'rel_mag': pars2})
     assert float(scans.fit_result['offset'].sel(counter='rel_mag')) == pytest.approx(1, abs=0.1)
-    with pytest.raises(ValueError):
-        scans.fit([mod], pars)
+    # lists are only supported for the elements of a sequence
+    with pytest.raises(TypeError):
+        scans.fit(mod, [pars, pars2])
+    with pytest.raises(KeyError):
+        scans.fit(mod, {'abs_mag': pars})
 
 
 def test_fit_report(ev, model, capsys):
@@ -322,3 +325,31 @@ def test_sardana_nexus_dataset(tmp_path):
         assert isinstance(ds, xr.Dataset)
         assert ds['pmPump'].dims == ('point',)
         np.testing.assert_array_equal(source.scan435.mhor, ds['mhor'].values)
+
+
+def test_sequence_fit_parameters_per_element(ev, model):
+    mod, pars = model
+    pars_list = []
+    for offset in [0.0021, 0.0022, 0.0023]:
+        p = pars.copy()
+        p['offset'].set(value=offset, vary=False)
+        pars_list.append(p)
+    seq = ev.sequence(SEQUENCE, xgrid=np.r_[-10:50:0.5]).fit(mod, pars_list)
+    np.testing.assert_allclose(seq.fit_result['offset'].sel(counter='abs_mag'),
+                               [0.0021, 0.0022, 0.0023])
+    # the bounds and fixed parameters of each element are kept for last_res_as_par
+    seq.fit(mod, pars_list, last_res_as_par=True)
+    np.testing.assert_allclose(seq.fit_result['offset'].sel(counter='abs_mag'),
+                               [0.0021, 0.0022, 0.0023])
+    with pytest.raises(ValueError):
+        seq.fit(mod, pars_list[:2])
+    # list of dicts: per element and counter
+    ev.clist = ['abs_mag', 'rel_mag']
+    seq = ev.sequence(SEQUENCE, xgrid=np.r_[-10:50:0.5])
+    seq.fit(mod, [{'abs_mag': p, 'rel_mag': pars} for p in pars_list])
+    np.testing.assert_allclose(seq.fit_result['offset'].sel(counter='abs_mag'),
+                               [0.0021, 0.0022, 0.0023])
+    # the legacy method follows the same rule
+    res, _, _ = ev.fit_scan_sequence(SEQUENCE, mod, pars_list, xgrid=np.r_[-10:50:0.5],
+                                     skip_plot=True)
+    np.testing.assert_allclose(res['abs_mag']['offset'], [0.0021, 0.0022, 0.0023])

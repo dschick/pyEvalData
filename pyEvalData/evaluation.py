@@ -99,20 +99,36 @@ def _apply_legacy_plot_kwargs(opts):
         plt.grid(True)
 
 
-def _select_by_index(obj, i, counter, n):
-    """Select the element of a fit model or parameters for a counter.
+def _select_counter(obj, counter):
+    """Select the fit model or parameters for a counter.
 
-    ``obj`` can be a single object, a ``dict`` with counters as keys, or a
-    ``list``/``tuple`` with one element per counter.
+    ``obj`` can be a single object or a ``dict`` with the counters as keys.
     """
     if isinstance(obj, (lf.Parameters, lf.Model)):
         return obj
     elif isinstance(obj, dict):
-        return obj[counter]
+        try:
+            return obj[counter]
+        except KeyError:
+            raise KeyError('No fit model or parameters given for counter '
+                           '\'{:s}\'!'.format(counter)) from None
     elif isinstance(obj, (list, tuple)):
+        raise TypeError('Lists of fit models or parameters are only supported by '
+                        'Sequence.fit() with one element per element of the sequence. '
+                        'Use a dict with the counters as keys for different counters.')
+    return obj
+
+
+def _select_element(obj, i, n):
+    """Select the fit model or parameters for the i-th element of a sequence.
+
+    A ``list``/``tuple`` provides one element per element of the sequence.
+    """
+    if isinstance(obj, (list, tuple)):
         if len(obj) != n:
-            raise ValueError('Lists of models or parameters must provide one element '
-                             'per counter!')
+            raise ValueError('Lists of fit models or parameters must provide one element '
+                             'per element of the sequence ({:d} given, {:d} '
+                             'expected)!'.format(len(obj), n))
         return obj[i]
     return obj
 
@@ -1026,9 +1042,10 @@ class Scans:
         `fit_result` attribute.
 
         Args:
-            mod (lmfit.Model|list|dict): fit model. A ``list`` provides one
-                model per counter, a ``dict`` the models by counter name.
-            pars (lmfit.Parameters|list|dict): fit parameters, same as ``mod``.
+            mod (lmfit.Model|dict): fit model or a ``dict`` with the models
+                by counter name.
+            pars (lmfit.Parameters|dict): fit parameters, same as ``mod``.
+                The parameters are not altered.
             select (str|ndarray, optional): boolean array or evaluatable string
                 to select the x-range for fitting, e.g. ``'x2plot < 10'``. The
                 names ``x2plot``, ``y2plot``, ``xerr2plot``, and ``yerr2plot``
@@ -1040,7 +1057,7 @@ class Scans:
             fit_method (str, optional): lmfit's fit method. Defaults to 'leastsq'.
             nan_policy (str, optional): lmfit's NaN policy. Defaults to 'propagate'.
             start_values (dict{str:dict{str:float}}, optional): start values
-                of the parameters by counter. Defaults to None.
+                of the varying parameters by counter. Defaults to None.
 
         Returns:
             Scans: current object.
@@ -1048,12 +1065,13 @@ class Scans:
         """
         clist = self.clist
         results = []
-        for i, counter in enumerate(clist):
-            _mod = _select_by_index(mod, i, counter, len(clist))
-            _pars = _select_by_index(pars, i, counter, len(clist)).copy()
+        for counter in clist:
+            _mod = _select_counter(mod, counter)
+            _pars = _select_counter(pars, counter).copy()
             if start_values is not None and counter in start_values:
                 for pname, value in start_values[counter].items():
-                    if pname in _pars:
+                    # fixed and constrained parameters keep their values
+                    if pname in _pars and _pars[pname].vary and not _pars[pname].expr:
                         _pars[pname].value = value
 
             x2plot = self.x2plot
@@ -1322,9 +1340,11 @@ class Sequence:
         and parameters. Sets the `fit_result` attribute.
 
         Args:
-            mod (lmfit.Model|list|dict): fit model. A ``list`` provides one
-                model per counter, a ``dict`` the models by counter name.
-            pars (lmfit.Parameters|list|dict): fit parameters, same as ``mod``.
+            mod (lmfit.Model|dict|list): fit model. A ``dict`` provides the
+                models by counter name, a ``list`` one model (or ``dict``) per
+                element of the sequence.
+            pars (lmfit.Parameters|dict|list): fit parameters, same as ``mod``,
+                e.g. a ``list`` with different start values for each element.
                 The parameters are not altered.
             select (str|ndarray, optional): boolean array or evaluatable string
                 to select the x-range, see ``Scans.fit()``. Defaults to ''.
@@ -1335,16 +1355,20 @@ class Sequence:
             fit_method (str, optional): lmfit's fit method. Defaults to 'leastsq'.
             nan_policy (str, optional): lmfit's NaN policy. Defaults to 'propagate'.
             last_res_as_par (bool, optional): use the results of the last
-                element as start values for the next one. Defaults to False.
+                element as start values for the next one. Bounds as well as
+                fixed and constrained parameters are still taken from ``pars``.
+                Defaults to False.
 
         Returns:
             Sequence: current object.
 
         """
+        n = len(self.scans_list)
         start_values = None
-        for scans in self.scans_list:
-            scans.fit(mod, pars, select=select, report=0, weights=weights,
-                      fit_method=fit_method, nan_policy=nan_policy, start_values=start_values)
+        for i, scans in enumerate(self.scans_list):
+            scans.fit(_select_element(mod, i, n), _select_element(pars, i, n), select=select,
+                      report=0, weights=weights, fit_method=fit_method, nan_policy=nan_policy,
+                      start_values=start_values)
             if last_res_as_par:
                 res = scans.fit_result
                 start_values = {
