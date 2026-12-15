@@ -32,3 +32,9 @@ docs/source/**/dask-worker-space
 # codecov
 coverage.xml
 .coverage
+# docs jupyter
+docs/jupyter_execute
+
+# nox and uv
+.nox
+.venv

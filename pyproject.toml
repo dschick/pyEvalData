@@ -1,0 +1,137 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyEvalData"
+version = "1.6.0"
+description = "Python module to read and evaluate experimental data"
+readme = "README.md"
+license = "MIT"
+authors = [
+    {name = "Daniel Schick", email = "schick.daniel@gmail.com"}
+]
+requires-python = ">=3.10"
+keywords = ["data evaluation", "analysis", "SPEC", "h5", "NeXus", "PAL-XFEL"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy",
+    "matplotlib",
+    "lmfit",
+    "scipy",
+    "uncertainties",
+    "xrayutilities",
+    "h5py>=3.0",
+    "nexusformat",
+]
+
+[dependency-groups]
+test = [
+    "pytest",
+    "pytest-cov",
+]
+lint = ["ruff"]
+
+[project.optional-dependencies]
+docs = [
+    "sphinx>=5.0",
+    "ipykernel",
+    "ipywidgets",
+    "autodocsumm",
+    "sphinx-book-theme",
+    "sphinx_design",
+    "sphinx_copybutton",
+    "myst_nb",
+    "ultrafastFitFunctions",
+]
+
+[project.urls]
+homepage = "https://github.com/dschick/pyEvalData"
+repository = "https://github.com/dschick/pyEvalData.git"
+documentation = "https://pyevaldata.readthedocs.io"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pyEvalData"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/example_data", "/docs", "/.github"]
+
+[tool.uv]
+required-version = ">=0.12.12"
+
+[tool.pytest.ini_options]
+filterwarnings = "ignore::DeprecationWarning"
+
+[tool.bumpversion]
+current_version = "1.6.0"
+parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)(?:(?P<pre_l>a|b|rc)(?P<pre_n>\\d+))?"
+serialize = ["{major}.{minor}.{patch}{pre_l}{pre_n}", "{major}.{minor}.{patch}"]
+search = "{current_version}"
+replace = "{new_version}"
+regex = false
+tag_name = "v{new_version}"
+tag_message = "Bump version: {current_version} → {new_version}"
+allow_dirty = false
+message = "Bump version: {current_version} → {new_version}"
+commit = true
+tag = true
+
+[tool.bumpversion.parts.pre_l]
+values = ["a", "b", "rc", "final"]
+optional_value = "final"
+
+[tool.bumpversion.parts.pre_n]
+first_value = "1"
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "pyEvalData/__init__.py"
+
+[[tool.bumpversion.files]]
+filename = "docs/source/conf.py"
+
+[[tool.bumpversion.files]]
+filename = "uv.lock"
+search = """
+name = "pyevaldata"
+version = "{current_version}"
+"""
+replace = """
+name = "pyevaldata"
+version = "{new_version}"
+"""
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["docs", "build", "dist", ".nox", ".venv"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+]
+
+[tool.ruff.lint.per-file-ignores]
+# logging is configured before the submodules are imported
+"pyEvalData/__init__.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pyEvalData"]
