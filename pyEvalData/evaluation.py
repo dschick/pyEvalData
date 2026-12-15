@@ -38,6 +38,19 @@ __all__ = ['Evaluation']
 __docformat__ = 'restructuredtext'
 
 
+def _abs_err(err):
+    """Absolute error bar sizes for matplotlib (>= 3.7 rejects negative errors).
+
+    Propagated errors of e.g. ratios of negative signals can be negative.
+    """
+    if err is None:
+        return err
+    try:
+        return np.abs(np.asarray(err, dtype=float))
+    except (TypeError, ValueError):
+        return err
+
+
 class Evaluation(object):
     """Evaluation
 
@@ -273,8 +286,7 @@ class Evaluation(object):
             TYPE: DESCRIPTION.
 
         """
-        data, meta = self.source.get_scan_data(scan_num)
-        print(meta)
+        data, _ = self.source.get_scan_data(scan_num)
         if self.apply_data_filter:
             data = self.filter_data(data)
         return data
@@ -293,7 +305,7 @@ class Evaluation(object):
         if self.apply_data_filter:
             for i, data in enumerate(data_list):
                 data_list[i] = self.filter_data(data)
-        return data_list
+        return data_list, meta_list
 
     def avg_N_bin_scans(self, scan_list, xgrid=np.array([]), binning=True):
         """Averages data defined by the counter list, clist, onto an optional
@@ -332,7 +344,7 @@ class Evaluation(object):
         source_cols = []
         concat_data = np.array([])
 
-        data_list = self.get_scan_list_data(scan_list)
+        data_list, _ = self.get_scan_list_data(scan_list)
 
         for i, (spec_data, scan_num) in enumerate(zip(data_list, scan_list)):
             # traverse the scan list and read data
@@ -342,10 +354,10 @@ class Evaluation(object):
             # except Exception:
             #     raise
             #     print('Scan #' + scan_num + ' not found, skipping')
-
             if i == 0 or len(source_cols) == 0:  # we need to evaluate this only once
                 # these are the base spec counters which are present in the data
                 # file plus custom counters
+
                 source_cols = list(
                     set(list(spec_data.dtype.names) + self.custom_counters))
 
@@ -595,7 +607,7 @@ class Evaluation(object):
                 else:
                     plt.errorbar(
                         x2plot, y2plot[col], fmt=fmt, label=lt,
-                        xerr=xerr2plot, yerr=yerr2plot[col])
+                        xerr=_abs_err(xerr2plot), yerr=_abs_err(yerr2plot[col]))
 
         if not skip_plot:
             # add a legend, labels, title and set the limits and grid
@@ -1174,8 +1186,9 @@ class Evaluation(object):
                         np.min(x2plot), np.max(x2plot), 10000)
                     plot = plt.plot(x2plotFit-offsetX,
                                     out.eval(x=x2plotFit), '-', lw=2, alpha=1)
-                    plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                 yerr=yerr2plot, label=_lt, alpha=0.25, color=plot[0].get_color())
+                    plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=_abs_err(xerr2plot),
+                                 yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25,
+                                 color=plot[0].get_color())
 
                     if len(parameters) > 5:
                         # move the legend outside the plot for more than
@@ -1218,8 +1231,7 @@ class Evaluation(object):
                             2, 1, height_ratios=[1, 3], hspace=0.1)
                         ax1 = plt.subplot(gs[0])
                         markerline, stemlines, baseline = plt.stem(
-                            x2plot-offsetX, out.residual, markerfmt=' ',
-                            use_line_collection=True)
+                            x2plot-offsetX, out.residual, markerfmt=' ')
                         plt.setp(stemlines, 'color',
                                  plot[0].get_color(), 'linewidth', 2, alpha=0.5)
                         plt.setp(baseline, 'color', 'k', 'linewidth', 0)
@@ -1250,8 +1262,8 @@ class Evaluation(object):
                             np.min(x2plot), np.max(x2plot), 1000)
                         ax2.plot(x2plotFit-offsetX, out.eval(x=x2plotFit),
                                  '-', lw=2, alpha=1, color=plot[0].get_color())
-                        ax2.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                     yerr=yerr2plot, label=_lt, alpha=0.25,
+                        ax2.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=_abs_err(xerr2plot),
+                                     yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25,
                                      color=plot[0].get_color())
                         plt.legend(frameon=True, loc=0, numpoints=1)
 
