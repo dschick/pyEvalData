@@ -391,3 +391,16 @@ def test_legacy_show_single_leaves_no_empty_figure(ev, model):
     ev.plot_scan_sequence(SEQUENCE[:2], xgrid=GRID, show_single=True, grid_on=True)
     assert all(fig.axes for fig in map(plt.figure, plt.get_fignums()))
     plt.close('all')
+
+
+def test_plot_separate_titles(ev):
+    import matplotlib.pyplot as plt
+    fig = plt.figure()
+    ev.scans([1], xgrid=GRID, clist=['abs_mag', 'rel_mag']).plot(plot_separate=True)
+    assert fig.get_suptitle() == 'sardana_spec.spec #0001'
+    assert [ax.get_title() for ax in fig.axes] == ['abs_mag', 'rel_mag']
+    fig.canvas.draw()
+    # the titles of the subplots do not overlap
+    boxes = [ax.title.get_window_extent() for ax in fig.axes]
+    assert boxes[0].x1 < boxes[1].x0
+    plt.close(fig)

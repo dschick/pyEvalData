@@ -1175,12 +1175,18 @@ class Scans(Result):
             fmt = 'o' if has_fit else '-o'
 
         clist = self.clist
+        if plot_separate:
+            # the name as title of the figure and the counters as titles of
+            # the subplots, which are arranged without overlap
+            fig = plt.gcf()
+            fig.suptitle(self.name)
+            fig.set_layout_engine('constrained')
         for i, counter in enumerate(clist):
             title = self.name
             if plot_separate:
                 # use subplot for separate plotting
                 plt.subplot(1, len(clist), i+1)
-                title += ' | ' + counter
+                title = counter
 
             if len(label_text) == 0:
                 # if no label_text is given use the counter name

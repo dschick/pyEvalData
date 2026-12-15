@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
-    "matplotlib",
+    "matplotlib>=3.6",
     "lmfit",
     "scipy",
     "uncertainties",

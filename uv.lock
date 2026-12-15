@@ -3636,7 +3636,7 @@ requires-dist = [
     { name = "ipykernel", marker = "extra == 'docs'" },
     { name = "ipywidgets", marker = "extra == 'docs'" },
     { name = "lmfit" },
-    { name = "matplotlib" },
+    { name = "matplotlib", specifier = ">=3.6" },
     { name = "myst-nb", marker = "extra == 'docs'" },
     { name = "nexusformat" },
     { name = "numpy" },
