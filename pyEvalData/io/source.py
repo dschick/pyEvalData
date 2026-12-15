@@ -184,8 +184,9 @@ class Source(object):
         The optional ``scan_number_list`` runs the update only if required
         for the included scan.
 
-        Attributes:
-            scan_number_list (list[int]): explicit list of scans
+        Args:
+            scan_number_list (list[int], optional): explicit list of scans.
+              Defaults to an empty list.
 
         """
 
@@ -291,6 +292,9 @@ class Source(object):
         Return the number of the last scan in the `scan_dict`.
         If the `scan_dict` is empty return 0.
 
+        Returns:
+            number (int): number of the last scan.
+
         """
         try:
             return sorted(self.scan_dict.keys())[-1]
@@ -300,7 +304,10 @@ class Source(object):
     def get_all_scan_numbers(self):
         """get_all_scan_numbers
 
-        Return the all scan number from the `scan_dict`.
+        Return all scan numbers of the `scan_dict`.
+
+        Returns:
+            numbers (list[int]): numbers of all scans.
 
         """
         try:
@@ -316,7 +323,7 @@ class Source(object):
         Args:
             scan_number (uint): number of the scan.
             read_data (bool, optional): read data from source.
-              Defaults to `False`.
+              Defaults to `True`.
             dismiss_update (bool, optional): Dismiss update even if set as
               object attribute. Defaults to `False`.
 
@@ -345,7 +352,7 @@ class Source(object):
         Args:
             scan_number_list (list(uint)): list of numbers of the scan.
             read_data (bool, optional): read data from source.
-              Defaults to `False`.
+              Defaults to `True`.
 
         Returns:
             scans (list(Scan)): list of scan object.
@@ -570,6 +577,11 @@ class Source(object):
 
         Saves a scan to the nexus file.
 
+        Args:
+            scan (Scan): scan object.
+            nxs_file (NXFile, optional): file handle to the NeXus file.
+              Defaults to the file of the source.
+
         """
         if nxs_file == '':
             nxs_file = self.get_nexus_file()
@@ -644,7 +656,7 @@ class Source(object):
     def get_nexus_file(self, mode='rw'):
         """get_nexus_file
 
-        Return the file handle to the NeXus file in a given ``mode```.
+        Return the file handle to the NeXus file in a given ``mode``.
 
         Args:
             mode (str, optional): file mode. defaults to 'rw'.
@@ -663,6 +675,8 @@ class Source(object):
 
     @property
     def nexus_file_name(self):
+        """str: name of the NeXus file including the postfix and the
+        extension ``.nxs``."""
         return self._nexus_file_name
 
     @nexus_file_name.setter
@@ -671,6 +685,7 @@ class Source(object):
 
     @property
     def start_scan_number(self):
+        """int: first scan number to parse."""
         return self._start_scan_number
 
     @start_scan_number.setter
@@ -686,6 +701,7 @@ class Source(object):
 
     @property
     def stop_scan_number(self):
+        """int: last scan number to parse, -1 for all scans."""
         return self._stop_scan_number
 
     @stop_scan_number.setter

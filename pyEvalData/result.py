@@ -170,15 +170,36 @@ class Result:
         return {name: var.values for name, var in self._ds.coords.items()}
 
     def keys(self):
-        """Names of the data entries without the coordinates."""
+        """keys
+
+        Names of the data entries without the coordinates.
+
+        Returns:
+            names (list[str]): names of the data entries.
+
+        """
         return list(self._ds.data_vars)
 
     def values(self):
-        """Arrays of the data entries."""
+        """values
+
+        Arrays of the data entries.
+
+        Returns:
+            values (list[ndarray]): data entries.
+
+        """
         return [var.values for var in self._ds.data_vars.values()]
 
     def items(self):
-        """Names and arrays of the data entries."""
+        """items
+
+        Names and arrays of the data entries.
+
+        Returns:
+            items (list[tuple[str, ndarray]]): names and data entries.
+
+        """
         return [(name, var.values) for name, var in self._ds.data_vars.items()]
 
     def get(self, name, default=None):

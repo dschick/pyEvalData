@@ -44,7 +44,8 @@ class PalH5(Source):
         file_name (str): file name including extension,
           can include regex pattern.
         file_path (str, optional): file path - defaults to ``./``.
-        follow_links (bool): follow links to external h5 files.
+        follow_links (bool, optional): follow links to external h5 files.
+          Defaults to False.
 
     Keyword Args:
         start_scan_number (uint): start of scan numbers to parse.
@@ -86,7 +87,7 @@ class PalH5(Source):
           re-generated of nexus file.
 
     """
-    def __init__(self, name, file_name, file_path, follow_links=False, **kwargs):
+    def __init__(self, name, file_name, file_path='./', follow_links=False, **kwargs):
         # must be set before super().__init__, which already calls update()
         self.follow_links = follow_links
         super().__init__(file_name, file_path, **kwargs)
@@ -165,7 +166,7 @@ class PalH5(Source):
     def read_raw_scan_data(self, scan):
         """read_raw_scan_data
 
-        Reads the data for a given scan object from Sardana NeXus file.
+        Reads the data for a given scan object from the PAL h5 files.
 
         Args:
             scan (Scan): scan object.

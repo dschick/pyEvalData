@@ -214,6 +214,8 @@ class Evaluation:
 
     @property
     def clist(self):
+        """list[str]: counters to evaluate. A single string or the keys of a
+        ``dict`` are converted to a list."""
         return self._clist
 
     @clist.setter
@@ -530,7 +532,7 @@ class Evaluation:
         Returns:
             (tuple):
             - *avg_data (ndarray)* - averaged data for the scan list.
-            - *std_data (ndarray)* - standard derivation of the data for the scan list.
+            - *std_data (ndarray)* - standard deviation of the data for the scan list.
             - *err_data (ndarray)* - error of the data for the scan list.
             - *name (str)* - name of the data set.
 
@@ -619,8 +621,8 @@ class Evaluation:
                 Defaults to 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none].
                 Defaults to 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                Defaults to False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data. Defaults to True.
             label_format (str, optional): format string to generate labels from
                 parameters, e.g. ``'{:.0f} K'``. Defaults to empty string.
@@ -674,13 +676,13 @@ class Evaluation:
         Args:
             scan_list (list[int]): list of scan numbers.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
+                empty so use the x-axis of the first scan of the sequence.
             yerr (str, optional): type of the errors in y: [err, std, none]
                 default is 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data - default is True
 
         Returns:
@@ -708,13 +710,13 @@ class Evaluation:
                 list/tuple[list[int],
                 int/str]]): sequence of scan lists and parameters.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
+                empty so use the x-axis of the first scan of the sequence.
             yerr (str, optional): type of the errors in y: [err, std, none]
                 default is 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data - default is True
 
         Returns:
@@ -744,11 +746,11 @@ class Evaluation:
                 default is 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data - default is True
             label_text (str, optional): Label of the plot - default is none.
-            fmt (str, optional): format string of the plot - defaults is -o.
+            fmt (str, optional): format string of the plot - defaults to '-o'.
             plot_separate (bool, optional): use separate subplots for different
                 counters. Defaults to False.
             skip_plot (bool, optional): skip plotting. Defaults to False.
@@ -790,17 +792,17 @@ class Evaluation:
                 list/tuple[list[int],
                 int/str]]): sequence of scan lists and parameters.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
+                empty so use the x-axis of the first scan of the sequence.
             yerr (str, optional): type of the errors in y: [err, std, none]
                 default is 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data - default is True
             label_format (str, optional): format string to generate labels from
                 parameters. Defaults to empty string.
-            fmt (str, optional): format string of the plot - defaults is -o.
+            fmt (str, optional): format string of the plot - defaults to '-o'.
             plot_separate (bool, optional): use separate subplots for different
                 counters. Defaults to False.
             show_single (bool, optional): show single figure for each sequence
@@ -846,7 +848,7 @@ class Evaluation:
         Args:
             scan_list (list[int]): list of scan numbers.
             mod (lmfit.Model): fit model.
-            pars (lmfit.parameters): fit parameters.
+            pars (lmfit.Parameters): fit parameters.
 
         Keyword Args:
             see ``fit_scan_sequence``.
@@ -881,20 +883,21 @@ class Evaluation:
             scan_sequence (list[
                 list/tuple[list[int],
                 int/str]]): sequence of scan lists and parameters.
-            mod (lmfit.Model): fit model.
-            pars (lmfit.parameters): fit parameters.
+            mod (lmfit.Model|dict|list): fit model, see ``Sequence.fit()``.
+            pars (lmfit.Parameters|dict|list): fit parameters, see
+                ``Sequence.fit()``.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
+                empty so use the x-axis of the first scan of the sequence.
             yerr (str, optional): type of the errors in y: [err, std, none]
                 default is 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data. Defaults to True.
             label_format (str, optional): format string to generate labels from
                 parameters. Defaults to empty string.
-            fmt (str, optional): format string of the plot - defaults is o.
+            fmt (str, optional): format string of the plot - defaults to 'o'.
             select (str, optional): evaluatable string to select x-range, e.g.
                 ``'x2plot < 10'``. Defaults to empty string.
             fit_report (uint, optional): Default is 0 - no report. 1 - fit
@@ -963,9 +966,9 @@ class Evaluation:
             xerr (str, optional): type of the errors in x: [err, std, none]
                 default is 'std'.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
-            norm2one (bool, optional): normalize transient data to 1 for t < t0
-                default is False.
+                empty so use the x-axis of the first scan of the sequence.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
             binning (bool, optional): enable binning of data - default is True
 
         """
@@ -1018,12 +1021,6 @@ class Scans(Result):
 
     Args:
         dataset (xarray.Dataset): evaluated data.
-
-    Attributes:
-        fit_result (Result): fit results with the dimension ``counter`` and
-            the entries ``<parameter>``, ``<parameter>_err``, ``chisqr``,
-            ``redchi``, ``com``, ``sum``, ``integral``, and ``fit``, which holds
-            the ``lmfit.model.ModelResult``.
 
     """
 
@@ -1265,6 +1262,10 @@ class Scans(Result):
 
     @property
     def fit_result(self):
+        """FitResult: fit results with the dimension ``counter`` and the
+        entries ``<parameter>``, ``<parameter>_err``, ``chisqr``, ``redchi``,
+        ``com``, ``sum``, ``integral``, and ``fit``, which holds the
+        ``lmfit.model.ModelResult``. None, if no fit was done."""
         if self._fit_result is None:
             self.log.warning('No fit result available.\n'
                              'Call .fit() method in advance.')
@@ -1289,7 +1290,8 @@ class Sequence(Result):
     This :class:`~pyEvalData.result.Result` holds the evaluated data of a
     sequence of scan lists and parameters for a given set of counters. The
     data of all elements have the dimensions ``sequence`` and ``<xcol>_grid``,
-    the mean x-values ``<xcol>`` are a 2D coordinate. The coordinate
+    as all elements share the same grid, and the mean x-values ``<xcol>`` are
+    a 2D coordinate. Without binning, the second dimension is ``point``. The coordinate
     ``sequence`` holds the parameters, ``index`` enumerates the elements, and
     ``label`` and ``name`` hold the labels and names of the elements. The
     `Scans` of the elements are available as ``scans_list``.
@@ -1433,8 +1435,9 @@ class Sequence(Result):
 
     @property
     def fit_result(self):
-        """Result: fit results of all elements along the dimensions
-        ``sequence`` and ``counter``, see ``Scans.fit_result``."""
+        """FitResult: fit results of all elements along the dimensions
+        ``sequence`` and ``counter``, see ``Scans.fit_result``. None, if not
+        all elements were fitted."""
         results = [scans._fit_result for scans in self.scans_list]
         if any(res is None for res in results):
             self.log.warning('No fit result available.\n'
@@ -1447,7 +1450,7 @@ class Sequence(Result):
 
     @property
     def fit_results(self):
-        """Result: alias of ``fit_result``."""
+        """FitResult: alias of ``fit_result``."""
         return self.fit_result
 
     @property

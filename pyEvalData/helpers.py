@@ -47,7 +47,7 @@ def edges4grid(grid):
     The ``grid`` is NOT altered - on purpose!
     So even if the ``grid`` is not *unique* there will be bins of width 0.
 
-    Be also aware of the hanling of the first and last bin, as they will
+    Be also aware of the handling of the first and last bin, as they will
     contain values which will lay outside of the original ``grid``.
 
     grid       x     x     x     x     x     x     x     x
@@ -56,7 +56,7 @@ def edges4grid(grid):
 
     binwidth <---> <---> <---> <---> <---> <---> <---> <--->
 
-    Attributes:
+    Args:
         grid (ndarray[float]): array of grid points.
 
     Returns:
@@ -79,20 +79,20 @@ def bin_data(y, x, X, statistic='mean'):
 
     This is a wrapper around `scipy's binned_statistic
     <https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.binned_statistic.html>`_.
-    In the first step possbile masked elements from the input arrays `x` and
+    In the first step possible masked elements from the input arrays `x` and
     `y` are removed. The same applies for the new grid array `X` which is also
-    sorted and made unique.
+    sorted and made unique. Non-finite values of `y` are set to 0.
 
     In a second step the edges for the new grid are calculated by
     ``edges4grid`` and used to calculate the new binned values `Y` by using
-    ``scipy.stats.binned_statistsic``.
+    ``scipy.stats.binned_statistic``.
 
     The type of `statistic` can be chosen. In case of `sum` Poisson statistics
-    are applied to calculate the standard derivation of the binned values `Y`.
+    are applied to calculate the standard deviation of the binned values `Y`.
     Also errors due to the horizontal binning are calculated and returned.
     All return values contain only elements with according non-zero bins.
 
-    Arguments:
+    Args:
         y (ndarray[float]): input y array.
         x (ndarray[float]): input x array.
         X (ndarray[float]): new grid array.
@@ -102,11 +102,11 @@ def bin_data(y, x, X, statistic='mean'):
     Returns:
         (tuple):
         - *Y (ndarray[float])* - binned Y data without zero-bins.
-        - *X (ndarray[float])* - new X grid array.
+        - *X (ndarray[float])* - grid points of the non-empty bins.
         - *Yerr (ndarray[float])* - Error for Y, according to statistic.
-        - *Xerr (ndarray[float])* - Error for Y, according to statistic.
+        - *Xerr (ndarray[float])* - Error for X.
         - *Ystd (ndarray[float])* - Std for Y, according to statistic.
-        - *Xstd (ndarray[float])* - Std for X, according to statistic.
+        - *Xstd (ndarray[float])* - Std for X.
         - *edges (ndarray[float])* - Edges of binned data.
         - *bins (ndarray[float])* - Indices of the bins.
         - *n (ndarray[float])* - Number of values per given bin.
