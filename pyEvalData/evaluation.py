@@ -216,7 +216,7 @@ class Evaluation(object):
             # traverse all found counter names
             if len(key.group()) > 0:
                 # the match is > 0
-                if not key.group() in keys:
+                if key.group() not in keys:
                     # the counter name is not in the keys list
 
                     # remember this counter name in the key list in order

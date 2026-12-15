@@ -19,8 +19,10 @@
 
 # -- Project information -----------------------------------------------------
 
+from datetime import datetime
+
 project = 'pyEvalData'
-copyright = '2021, Daniel Schick'
+copyright = '2015-{:d}, Daniel Schick'.format(datetime.now().year)
 author = 'Daniel Schick'
 
 # The short X.Y version
@@ -33,7 +35,7 @@ release = version
 
 # If your documentation needs a minimal Sphinx version, state it here.
 #
-needs_sphinx = '4.3'
+needs_sphinx = '5.0'
 
 # Add any Sphinx extension module names here, as strings. They can be
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
@@ -59,7 +61,9 @@ templates_path = ['_templates']
 #
 source_suffix = ['.rst', '.md']
 
-jupyter_execute_notebooks = "auto"
+# execute the example notebooks, as they are stored without outputs
+nb_execution_mode = "auto"
+nb_execution_timeout = 600
 # execution_excludepatterns = ['*.ipynb']
 
 suppress_warnings = ['myst.mathjax']
@@ -72,7 +76,7 @@ master_doc = 'index'
 #
 # This is also used if you do content translation via gettext catalogs.
 # Usually you set "language" from the command line for these cases.
-language = None
+language = 'en'
 
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
