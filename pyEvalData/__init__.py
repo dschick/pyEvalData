@@ -12,4 +12,4 @@ from . import helpers
 
 __all__ = ['Evaluation', 'Scans', 'Sequence', 'Result', 'FitResult', 'io', 'helpers']
 
-__version__ = '1.6.0'
+__version__ = '2.0.0'

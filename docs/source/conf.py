@@ -26,7 +26,7 @@ copyright = '2015-{:d}, Daniel Schick'.format(datetime.now().year)
 author = 'Daniel Schick'
 
 # The short X.Y version
-version = '1.6.0'
+version = '2.0.0'
 # The full version, including alpha/beta/rc tags
 release = version
 
