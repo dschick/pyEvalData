@@ -39,9 +39,9 @@ def new_eval(source, attrs):
     return ev
 
 
-def assert_close(actual, key, rtol=1e-10):
+def assert_close(actual, key, rtol=1e-10, atol=0):
     np.testing.assert_allclose(np.asarray(actual, dtype=float), REF[key], rtol=rtol,
-                               atol=0, equal_nan=True, err_msg=key)
+                               atol=atol, equal_nan=True, err_msg=key)
 
 
 @pytest.mark.parametrize('case', list(SCANS_CASES))
@@ -53,13 +53,16 @@ def test_plot_scans(spec, case):
     assert_close(x, f'{case}/x')
     assert_close(xerr, f'{case}/xerr')
     assert name == str(REF[f'{case}/name'])
-    # the counters are evaluated in single precision of the raw data without binning
+    # The counters are evaluated in single precision of the raw data without binning
     # and for numpy functions without error propagation, whose float32
-    # implementations differ in the last digit between platforms, e.g. on macOS
-    rtol = 1e-6 if case in ['nobinning', 'math_noprop'] else 1e-10
+    # implementations differ in the last digit between platforms, e.g. on macOS.
+    # This changes the errors by the precision of the values, not of the errors.
+    single = case in ['nobinning', 'math_noprop']
     for counter in clist:
-        assert_close(y[counter], f'{case}/y/{counter}', rtol=rtol)
-        assert_close(yerr[counter], f'{case}/yerr/{counter}', rtol=rtol)
+        ref = REF[f'{case}/y/{counter}']
+        atol = 1e-6 * np.nanmax(np.abs(ref)) if single else 0
+        assert_close(y[counter], f'{case}/y/{counter}', rtol=1e-6 if single else 1e-10)
+        assert_close(yerr[counter], f'{case}/yerr/{counter}', rtol=1e-10, atol=atol)
     # the attributes of the evaluation must not be altered
     assert ev.clist == clist
 
