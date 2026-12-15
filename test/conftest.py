@@ -1,7 +1,12 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+import matplotlib
 import pytest
-import pyEvalData as ped
+
+# non-interactive backend, so that plt.show() does not block on any OS
+matplotlib.use('Agg')
+
+import pyEvalData as ped  # noqa: E402
 
 
 @pytest.fixture(scope='module')

@@ -8,6 +8,7 @@
     Project Page <https://github.com/dschick/pyEvalData>
     Download from PyPI <https://pypi.org/project/pyEvalData>
     User Guide <user_guide>
+    Migration to v2.0 <migration>
     Examples <examples>
     API Documentation <api>
 ```

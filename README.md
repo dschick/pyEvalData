@@ -20,6 +20,7 @@ parameter.
 A minimal code example would look like this:
 
 ```python
+import numpy as np
 import pyEvalData as ped
 # define your data source
 spec = ped.io.Spec(file_name='data.spec')
@@ -28,8 +29,11 @@ ev = ped.Evaluation(spec)
 # define the x- and y-data
 ev.xcol = 'motor1'
 ev.clist = ['ct1', 'ct2', 'ct1/ct2']
-# create a plot for scans 1-3
-ev.plot_scans([1, 2, 3])
+# average, bin, and plot scans 1-3
+scans = ev.scans([1, 2, 3], xgrid=np.r_[0:10:0.1]).plot()
+# the evaluated data as numpy arrays and as xarray.Dataset
+scans['ct1/ct2'], scans['ct1/ct2_err'], scans['motor1']
+scans.to_xarray()
 ```
 
 Please follow the [user guide](https://pyevaldata.readthedocs.io/en/latest/user_guide.html)
@@ -46,6 +50,8 @@ your first steps with `pyEvalData`.
   * camera images (Dectris Pilatus, Princeton MTE, Greateyes, ...)
   * composite sources
 - easy implementation of new raw-data formats using an `interface class`
+- raw and evaluated data as [xarray](https://docs.xarray.dev) `Dataset` for
+  easy selection, plotting, and export
 - common methods for plotting and fitting of experimental data, including:
   * data binning
   * error calculation

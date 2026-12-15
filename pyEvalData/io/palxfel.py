@@ -23,7 +23,6 @@
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-from numpy.core.records import fromarrays
 import os
 import h5py
 
@@ -45,7 +44,8 @@ class PalH5(Source):
         file_name (str): file name including extension,
           can include regex pattern.
         file_path (str, optional): file path - defaults to ``./``.
-        follow_links (bool): follow links to external h5 files.
+        follow_links (bool, optional): follow links to external h5 files.
+          Defaults to False.
 
     Keyword Args:
         start_scan_number (uint): start of scan numbers to parse.
@@ -87,10 +87,12 @@ class PalH5(Source):
           re-generated of nexus file.
 
     """
-    def __init__(self, name, file_name, file_path, follow_links=False, **kwargs):
-        super().__init__(file_name, file_path, **kwargs)
-        self.name = name
+    def __init__(self, name, file_name, file_path='./', follow_links=False, **kwargs):
+        # must be set before super().__init__, which already calls update()
         self.follow_links = follow_links
+        super().__init__(file_name, file_path, **kwargs)
+        # Source.__init__ sets name to file_name, so set it afterwards
+        self.name = name
 
     def parse_raw(self):
         """parse_raw
@@ -110,7 +112,7 @@ class PalH5(Source):
                 try:
                     scan_number = int(sub_dir)
                 except ValueError:
-                    self.log.exception('{:s} is no scan folder - skipping'.format(sub_dir))
+                    self.log.debug('{:s} is no scan folder - skipping'.format(sub_dir))
                     continue
 
                 if (scan_number >= self.start_scan_number) and \
@@ -158,11 +160,13 @@ class PalH5(Source):
                         except OSError:
                             self.log.warning('Could not open file {:s}'.format(h5_file))
                             continue
+            # only the top level folder contains the scan folders
+            break
 
     def read_raw_scan_data(self, scan):
         """read_raw_scan_data
 
-        Reads the data for a given scan object from Sardana NeXus file.
+        Reads the data for a given scan object from the PAL h5 files.
 
         Args:
             scan (Scan): scan object.
@@ -178,22 +182,19 @@ class PalH5(Source):
         with h5py.File(h5_file, 'r') as h5:
             entry = h5['R{0:04d}'.format(scan.number)]
             # iterate through data fields
-            data_list = []
-            dtype_list = []
+            data = {}
             for key in entry['scan_dat'].keys():
                 # check for external h5 links
                 obj = entry['scan_dat'].get(key, getlink=True)
                 if isinstance(obj, h5py.ExternalLink):
-                    self.log.debug(f'Key \'{key}\' links to an external h5 file \'{obj.filename}\'')
+                    self.log.debug(f'Key \'{key}\' links to an external h5 file '
+                                   f'\'{obj.filename}\'')
                     if not self.follow_links:
-                        # following external links is not enables
+                        # following external links is not enabled
                         continue
 
-                data_list.append(entry['scan_dat'][key])
-                dtype_list.append((key,
-                                   entry['scan_dat'][key].dtype,
-                                   entry['scan_dat'][key].shape))
-            if len(data_list) > 0:
-                scan.data = fromarrays(data_list, dtype=dtype_list)
+                data[key] = entry['scan_dat'][key][()]
+            if len(data) > 0:
+                scan.data = data
             else:
                 scan.data = None

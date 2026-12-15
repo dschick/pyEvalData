@@ -22,14 +22,15 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
-from .. import config
 import logging
-
-from .scan import Scan
-
 import os.path as path
-from numpy.core.records import fromarrays
+
 import nexusformat.nexus as nxs
+import xarray as xr
+
+from .. import config
+from ..helpers import repr_html, repr_text, short_repr
+from .scan import Scan
 
 __all__ = ['Source']
 
@@ -65,7 +66,7 @@ class Source(object):
     Attributes:
         log (logging.logger): logger instance from logging.
         name (str): name of the source
-        scan_dict (dict(scan)): dict of scan objects with
+        scan_dict (dict{uint:Scan}): dict of scan objects with
           key being the scan number.
         start_scan_number (uint): start of scan numbers to parse.
         stop_scan_number (uint): stop of scan numbers to parse.
@@ -111,6 +112,45 @@ class Source(object):
         # update from the source
         self.update()
 
+    def _repr_parts(self, max_scans=10):
+        numbers = sorted(self.__dict__.get('scan_dict', {}).keys())
+        if len(numbers) > 0:
+            scans = '{:d} (#{:d} to #{:d})'.format(len(numbers), int(numbers[0]),
+                                                  int(numbers[-1]))
+        else:
+            scans = '0'
+        info = [['file', path.join(self.file_path, self.file_name)],
+                ['scans', scans]]
+        if self.use_nexus:
+            nexus = path.join(self.nexus_file_path, self.nexus_file_name)
+            info.append(['nexus file', nexus + ('' if self.nexus_file_exists else ' (missing)')])
+        for key in ['use_nexus', 'read_all_data', 'read_and_forget', 'update_before_read',
+                    'force_overwrite']:
+            info.append([key, str(getattr(self, key))])
+        # the first and last scans
+        if len(numbers) > max_scans:
+            shown = numbers[:max_scans//2] + [None] + numbers[-max_scans//2:]
+        else:
+            shown = numbers
+        rows = []
+        for number in shown:
+            if number is None:
+                rows.append(['\u2026', '', '', ''])
+                continue
+            meta = self.scan_dict[number].meta
+            rows.append([str(int(number)), short_repr(meta.get('cmd', ''), 60),
+                         str(meta.get('date', '')), str(meta.get('time', ''))])
+        return [(None, info, None), ('scans', rows, ['number', 'cmd', 'date', 'time'])]
+
+    def _repr_header(self):
+        return '{:s}: {:s}'.format(type(self).__name__, str(self.name))
+
+    def __repr__(self):
+        return repr_text(self._repr_header(), self._repr_parts())
+
+    def _repr_html_(self):
+        return repr_html(self._repr_header(), self._repr_parts())
+
     def __getattr__(self, attr):
         """__getattr__
 
@@ -144,8 +184,9 @@ class Source(object):
         The optional ``scan_number_list`` runs the update only if required
         for the included scan.
 
-        Attributes:
-            scan_number_list (list[int]): explicit list of scans
+        Args:
+            scan_number_list (list[int], optional): explicit list of scans.
+              Defaults to an empty list.
 
         """
 
@@ -251,6 +292,9 @@ class Source(object):
         Return the number of the last scan in the `scan_dict`.
         If the `scan_dict` is empty return 0.
 
+        Returns:
+            number (int): number of the last scan.
+
         """
         try:
             return sorted(self.scan_dict.keys())[-1]
@@ -260,7 +304,10 @@ class Source(object):
     def get_all_scan_numbers(self):
         """get_all_scan_numbers
 
-        Return the all scan number from the `scan_dict`.
+        Return all scan numbers of the `scan_dict`.
+
+        Returns:
+            numbers (list[int]): numbers of all scans.
 
         """
         try:
@@ -276,7 +323,7 @@ class Source(object):
         Args:
             scan_number (uint): number of the scan.
             read_data (bool, optional): read data from source.
-              Defaults to `False`.
+              Defaults to `True`.
             dismiss_update (bool, optional): Dismiss update even if set as
               object attribute. Defaults to `False`.
 
@@ -305,7 +352,7 @@ class Source(object):
         Args:
             scan_number_list (list(uint)): list of numbers of the scan.
             read_data (bool, optional): read data from source.
-              Defaults to `False`.
+              Defaults to `True`.
 
         Returns:
             scans (list(Scan)): list of scan object.
@@ -330,25 +377,23 @@ class Source(object):
         Returns data and meta information from a scan object from the `scan_dict`
         determined by the scan_number.
 
+        The data is returned as ``xarray.Dataset`` with the meta information as
+        attributes and the initial motor positions as scalar coordinates, if
+        a motor is not already part of the scan data.
+
         Args:
             scan_number (uint): number of the scan.
 
         Returns:
-            data (numpy.recarray[float]): scan data.
-            meta (dict()): scan meta information.
+            (tuple):
+            - *data (xarray.Dataset)* - scan data.
+            - *meta (dict)* - scan meta information.
 
         """
         self.log.debug('get_scan_data')
 
         scan = self.get_scan(scan_number)
-        if scan.data is not None:
-            data = scan.data.copy()
-        else:
-            data = None
-        meta = scan.meta.copy()
-        if self.read_and_forget:
-            scan.clear_data()
-        return data, meta
+        return self._pop_scan_data(scan)
 
     def get_scan_list_data(self, scan_number_list):
         """get_scan_list_data
@@ -360,8 +405,9 @@ class Source(object):
             scan_number_list (list(uint)): list of numbers of the scan.
 
         Returns:
-            data (list(numpy.recarray[float])): list of scan data.
-            meta (list(dict())): list scan meta information.
+            (tuple):
+            - *data (list(xarray.Dataset))* - list of scan data.
+            - *meta (list(dict))* - list scan meta information.
 
         """
         self.log.debug('get_scan_list_data')
@@ -369,11 +415,61 @@ class Source(object):
         data_list = []
         meta_list = []
         for scan in self.get_scan_list(scan_number_list):
-            data_list.append(scan.data.copy())
-            meta_list.append(scan.meta.copy())
-            if self.read_and_forget:
-                scan.clear_data()
+            data, meta = self._pop_scan_data(scan)
+            data_list.append(data)
+            meta_list.append(meta)
         return data_list, meta_list
+
+    def get_scan_list_dataset(self, scan_number_list, dim='scan'):
+        """get_scan_list_dataset
+
+        Returns the data for a list of scans as a single ``xarray.Dataset``
+        which is concatenated along the new dimension ``dim`` with the scan
+        numbers as coordinate. Scans with different numbers of points are
+        padded with ``NaN``. Initial motor positions and meta information
+        which differ between the scans become coordinates along ``dim``.
+
+        Args:
+            scan_number_list (list(uint)): list of numbers of the scan.
+            dim (str, optional): name of the new dimension. Defaults to 'scan'.
+
+        Returns:
+            data (xarray.Dataset): data of all scans.
+
+        """
+        data_list, meta_list = self.get_scan_list_data(scan_number_list)
+        numbers = [int(meta['number']) for meta in meta_list]
+        ds = xr.concat(data_list, dim=xr.DataArray(numbers, dims=dim, name=dim),
+                       join='outer', coords='different', compat='equals',
+                       combine_attrs='drop')
+        for key in ['cmd', 'date', 'time', 'int_time']:
+            ds = ds.assign_coords({key: (dim, [meta[key] for meta in meta_list])})
+        ds.attrs['source'] = self.name
+        return ds
+
+    def _pop_scan_data(self, scan):
+        """_pop_scan_data
+
+        Returns a copy of the data and meta information of a scan and clears
+        the data of the scan for `read_and_forget`.
+
+        Args:
+            scan (Scan): scan object.
+
+        Returns:
+            (tuple):
+            - *data (xarray.Dataset)* - scan data.
+            - *meta (dict)* - scan meta information.
+
+        """
+        if scan.data is None:
+            # e.g. same scan requested twice and cleared by read_and_forget
+            self.read_scan_data(scan)
+        data = scan.get_dataset()
+        meta = scan.meta.copy()
+        if self.read_and_forget:
+            scan.clear_data()
+        return data, meta
 
     def read_scan_data(self, scan):
         """read_scan_data
@@ -433,13 +529,11 @@ class Source(object):
             self.log.exception('Entry #{:d} not present in NeXus file!'.format(scan.number))
             return
         # iterate through data fields
-        data_list = []
-        dtype_list = []
+        data = {}
         for field in entry.data:
-            data_list.append(entry.data[field])
-            dtype_list.append((field, entry.data[field].dtype, entry.data[field].shape))
-        if len(data_list) > 0:
-            scan.data = fromarrays(data_list, dtype=dtype_list)
+            data[field] = entry.data[field].nxdata
+        if len(data) > 0:
+            scan.data = data
         else:
             scan.data = None
 
@@ -483,6 +577,11 @@ class Source(object):
 
         Saves a scan to the nexus file.
 
+        Args:
+            scan (Scan): scan object.
+            nxs_file (NXFile, optional): file handle to the NeXus file.
+              Defaults to the file of the source.
+
         """
         if nxs_file == '':
             nxs_file = self.get_nexus_file()
@@ -522,8 +621,8 @@ class Source(object):
             # check if there is any data present at all
             if scan.data is not None:
                 # iterate data
-                for col in scan.data.dtype.names:
-                    entry.data[col] = nxs.NXfield(scan.data[col])
+                for col, var in scan.data.data_vars.items():
+                    entry.data[col] = nxs.NXfield(var.values)
                 # clear data of the scan if it was not present before
                 # or read and forget
                 if clear_data or self.read_and_forget:
@@ -557,7 +656,7 @@ class Source(object):
     def get_nexus_file(self, mode='rw'):
         """get_nexus_file
 
-        Return the file handle to the NeXus file in a given ``mode```.
+        Return the file handle to the NeXus file in a given ``mode``.
 
         Args:
             mode (str, optional): file mode. defaults to 'rw'.
@@ -576,6 +675,8 @@ class Source(object):
 
     @property
     def nexus_file_name(self):
+        """str: name of the NeXus file including the postfix and the
+        extension ``.nxs``."""
         return self._nexus_file_name
 
     @nexus_file_name.setter
@@ -584,6 +685,7 @@ class Source(object):
 
     @property
     def start_scan_number(self):
+        """int: first scan number to parse."""
         return self._start_scan_number
 
     @start_scan_number.setter
@@ -599,6 +701,7 @@ class Source(object):
 
     @property
     def stop_scan_number(self):
+        """int: last scan number to parse, -1 for all scans."""
         return self._stop_scan_number
 
     @stop_scan_number.setter

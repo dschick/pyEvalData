@@ -23,7 +23,6 @@
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-from numpy.core.records import fromarrays
 import nexusformat.nexus as nxs
 import os
 
@@ -85,7 +84,7 @@ class SardanaNeXus(Source):
           re-generated of nexus file.
 
     """
-    def __init__(self, file_name, file_path, **kwargs):
+    def __init__(self, file_name, file_path='./', **kwargs):
         super().__init__(file_name, file_path, **kwargs)
 
     def parse_raw(self):
@@ -160,17 +159,13 @@ class SardanaNeXus(Source):
             self.log.exception('Entry #{:d} not present in NeXus file!'.format(scan.number))
             return
         # iterate through data fields
-        data_list = []
-        dtype_list = []
+        data = {}
         for field in entry.measurement:
             # do not add data which is already in the pre-scan snapshot
             # that is tricky if it is in the snapshot and scanned ...
             if field != 'pre_scan_snapshot':
-                data_list.append(entry.measurement[field])
-                dtype_list.append((field,
-                                   entry.measurement[field].dtype,
-                                   entry.measurement[field].shape))
-        if len(data_list) > 0:
-            scan.data = fromarrays(data_list, dtype=dtype_list)
+                data[field] = entry.measurement[field].nxdata
+        if len(data) > 0:
+            scan.data = data
         else:
-            scan.date = None
+            scan.data = None

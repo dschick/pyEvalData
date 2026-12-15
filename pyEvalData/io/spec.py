@@ -83,7 +83,7 @@ class Spec(Source):
           re-generated of nexus file.
 
     """
-    def __init__(self, file_name, file_path, **kwargs):
+    def __init__(self, file_name, file_path='./', **kwargs):
         super().__init__(file_name, file_path, **kwargs)
 
     def parse_raw(self):

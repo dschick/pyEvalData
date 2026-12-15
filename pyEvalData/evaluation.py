@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 # The MIT License (MIT)
-# Copyright (c) 2015-2020 Daniel Schick
+# Copyright (c) 2015-2026 Daniel Schick
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -22,29 +22,129 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
-from . import config
+
+import collections
 import logging
 
-import numpy as np
-import collections
+import lmfit as lf
 import matplotlib.pyplot as plt
-import matplotlib as mpl
-import re
+import numpy as np
+import xarray as xr
 from uncertainties import unumpy
-from .helpers import bin_data
 
-__all__ = ['Evaluation']
+from . import config
+from .helpers import (bin_data, eval_expression, repr_html, repr_text, resolve_counter_name,
+                      short_repr, traverse_counters)
+from .result import FitResult, Result
+
+__all__ = ['Evaluation', 'Scans', 'Sequence']
 
 __docformat__ = 'restructuredtext'
 
+_trapezoid = getattr(np, 'trapezoid', None) or getattr(np, 'trapz')
 
-class Evaluation(object):
+# label formats of the legacy ``sequence_type`` argument (< v2.0.0)
+_SEQUENCE_TYPE_FORMATS = {
+    'fluence': '{:.2f}  mJ/cm²',
+    'delay': '{:.2f}  ps',
+    'energy': '{:.2f}  eV',
+    'theta': '{:.2f}  deg',
+    'temperature': '{:.2f}  K',
+    'position': '{:.2f}  mm',
+    'voltage': '{:.2f}  V',
+    'current': '{:.2f}  A',
+    'text': '{}',
+}
+
+# plotting arguments of the legacy methods (< v2.0.0)
+_LEGACY_PLOT_KWARGS = ('ylims', 'xlims', 'fig_size', 'title_text', 'grid_on', 'ytext', 'xtext')
+
+
+def _abs_err(err):
+    """Absolute error bar sizes for matplotlib (>= 3.7 rejects negative errors).
+
+    Propagated errors of e.g. ratios of negative signals can be negative.
+    """
+    if err is None:
+        return err
+    try:
+        return np.abs(np.asarray(err, dtype=float))
+    except (TypeError, ValueError):
+        return err
+
+
+def _pop_legacy_plot_kwargs(kwargs, grid_on=True):
+    """Remove the legacy plotting arguments from ``kwargs`` and return them."""
+    opts = {'grid_on': grid_on}
+    for key in _LEGACY_PLOT_KWARGS:
+        if key in kwargs:
+            opts[key] = kwargs.pop(key)
+    return opts
+
+
+def _apply_legacy_plot_kwargs(opts):
+    """Apply the legacy plotting arguments to the current figure."""
+    if len(opts.get('fig_size', [])) > 0:
+        plt.gcf().set_size_inches(opts['fig_size'])
+    if len(opts.get('xlims', [])) > 0:
+        plt.xlim(opts['xlims'])
+    if len(opts.get('ylims', [])) > 0:
+        plt.ylim(opts['ylims'])
+    if len(opts.get('xtext', '')) > 0:
+        plt.xlabel(opts['xtext'])
+    if len(opts.get('ytext', '')) > 0:
+        plt.ylabel(opts['ytext'])
+    if len(opts.get('title_text', '')) > 0:
+        plt.title(opts['title_text'])
+    if opts.get('grid_on', False):
+        plt.grid(True)
+
+
+def _select_counter(obj, counter):
+    """Select the fit model or parameters for a counter.
+
+    ``obj`` can be a single object or a ``dict`` with the counters as keys.
+    """
+    if isinstance(obj, (lf.Parameters, lf.Model)):
+        return obj
+    elif isinstance(obj, dict):
+        try:
+            return obj[counter]
+        except KeyError:
+            raise KeyError('No fit model or parameters given for counter '
+                           '\'{:s}\'!'.format(counter)) from None
+    elif isinstance(obj, (list, tuple)):
+        raise TypeError('Lists of fit models or parameters are only supported by '
+                        'Sequence.fit() with one element per element of the sequence. '
+                        'Use a dict with the counters as keys for different counters.')
+    return obj
+
+
+def _select_element(obj, i, n):
+    """Select the fit model or parameters for the i-th element of a sequence.
+
+    A ``list``/``tuple`` provides one element per element of the sequence.
+    """
+    if isinstance(obj, (list, tuple)):
+        if len(obj) != n:
+            raise ValueError('Lists of fit models or parameters must provide one element '
+                             'per element of the sequence ({:d} given, {:d} '
+                             'expected)!'.format(len(obj), n))
+        return obj[i]
+    return obj
+
+
+class Evaluation:
     """Evaluation
 
     Main class for evaluating data.
     The raw data is accessed via a ``Source`` object.
     The evaluation allows to bin data, calculate errors and propagate them.
     There is also an interface to ``lmfit`` for easy batch-fitting.
+
+    The results of the evaluation are returned as ``Scans`` and ``Sequence``
+    objects, which are :class:`~pyEvalData.result.Result` containers of the evaluated
+    data and provide methods for fitting and plotting.
 
     Args:
         source (Source): raw data source.
@@ -58,9 +158,16 @@ class Evaluation(object):
         t0 (float): approx. time zero for delay scans to determine the
             unpumped region of the data for normalization.
         custom_counters (list[str]): list of custom counters - default is []
-        math_keys (list[str]): list of keywords which are evaluated as numpy functions
-        statistic_type (str): 'gauss' for normal averaging, 'poisson' for counting statistics
-        propagate_errors (bool): propagate errors for dpendent counters.
+        math_keys (list[str]): list of keywords which are evaluated as numpy
+            functions.
+        ignore_keys (list[str]): list of keywords which should not be
+            evaluated.
+        statistic_type (str): 'gauss' for normal averaging, 'poisson' for
+            counting statistics.
+        propagate_errors (bool): propagate errors for dependent counters.
+        apply_data_filter (bool): apply the data filters.
+        data_filters (list[str]): list of evaluatable statements to filter
+            the points of the raw data, e.g. ``'delay > 0'``.
 
     """
 
@@ -76,1261 +183,1377 @@ class Evaluation(object):
         self.math_keys = ['mean', 'sum', 'diff', 'max', 'min', 'round', 'abs',
                           'sin', 'cos', 'tan', 'arcsin', 'arccos', 'arctan',
                           'pi', 'exp', 'log', 'log10', 'sqrt', 'sign']
+        self.ignore_keys = []
         self.statistic_type = 'gauss'
         self.propagate_errors = True
         self.apply_data_filter = False
         self.data_filters = ['evaluatable statement']
 
+    def _repr_parts(self):
+        source = '{:s} \'{:s}\''.format(type(self.source).__name__, str(self.source.name))
+        info = [['source', source],
+                ['xcol', self.xcol],
+                ['clist', short_repr(self.clist)],
+                ['t0', short_repr(self.t0)],
+                ['statistic_type', self.statistic_type],
+                ['propagate_errors', str(self.propagate_errors)],
+                ['apply_data_filter', str(self.apply_data_filter)],
+                ['data_filters', short_repr(self.data_filters)]]
+        if len(self.custom_counters) > 0:
+            info.append(['custom_counters', short_repr(self.custom_counters)])
+        if len(self.ignore_keys) > 0:
+            info.append(['ignore_keys', short_repr(self.ignore_keys)])
+        cdef = [[name, definition] for name, definition in self.cdef.items()]
+        return [(None, info, None), ('counter definitions (cdef)', cdef, ['name', 'definition'])]
+
+    def __repr__(self):
+        return repr_text('Evaluation', self._repr_parts())
+
+    def _repr_html_(self):
+        return repr_html('Evaluation', self._repr_parts())
+
+    @property
+    def clist(self):
+        """list[str]: counters to evaluate. A single string or the keys of a
+        ``dict`` are converted to a list."""
+        return self._clist
+
+    @clist.setter
+    def clist(self, clist):
+        """clist
+
+        In order to keep backwards compatibility and to catch some wrong user
+        inputs, the given ``clist`` is converted to a ``list`` when a ``dict``
+        or a single string is given.
+
+        """
+        if isinstance(clist, dict):
+            clist = list(clist.keys())
+        elif isinstance(clist, str):
+            clist = [clist]
+        else:
+            clist = list(clist)
+        self._clist = clist
+
     def get_clist(self):
         """get_clist
 
-        Returns a list of counters as defined by the user.
-        If the counters where defined in a ``dict`` it will be converted
-        to a ``list`` for backwards compatibility.
+        Returns the list of counters, kept for backwards compatibility.
 
         Returns:
             clist (list[str]): list of counter names to evaluate.
 
         """
+        return list(self.clist)
 
-        if isinstance(self.clist, dict):
-            # the clist property is a dict, so retrun its keys as list
-            clist = list(self.clist.keys())
-        else:
-            clist = list(self.clist)
+    def eval_expression(self, expression, data, uncertainties=False):
+        """eval_expression
 
-        return clist
-
-    def traverse_counters(self, clist, source_cols=''):
-        """traverse_counters
-
-        Traverse all counters and replace all predefined counter definitions.
-        Returns also a list of the included source counters for error propagation.
+        Evaluate a counter expression with the ``math_keys`` and
+        ``ignore_keys`` of this evaluation. Predefined counters in ``cdef``
+        are resolved before.
 
         Args:
-            clist (list[str]): Initial counter list.
-            source_cols (list[str], optional): counters in the raw source data.
+            expression (str): counter expression.
+            data (Mapping): data providing the counters, e.g. a
+                ``xarray.Dataset``.
+            uncertainties (bool, optional): data contains uncertainties.
+                Defaults to False.
 
         Returns:
-            (tuple):
-            - *resolved_counters (list[str])* - resolved counters.
-            - *source_counters (list[str])* - all source counters in the resolved counters.
+            result (ndarray|xarray.DataArray|float): result of the expression.
 
         """
-        resolved_counters = []
-        source_counters = []
+        expression, _ = resolve_counter_name(self.cdef, expression)
+        return eval_expression(expression, data, self.math_keys, self.ignore_keys,
+                               uncertainties=uncertainties)
 
-        for counter_name in clist:
-            # resolve each counter in the clist
-            counter_string, res_source_counters = \
-                self.resolve_counter_name(counter_name, source_cols)
-
-            resolved_counters.append(counter_string)
-            source_counters.extend(res_source_counters)
-
-        return resolved_counters, list(set(source_counters))
-
-    def resolve_counter_name(self, col_name, source_cols=''):
-        """resolve_counter_name
-
-        Replace all predefined counter definitions in a given counter name.
-        The function works recursively.
-
-        Args:
-            col_name (str): initial counter string.
-            source_cols (list[str], optional): columns in the source data.
-
-        Returns:
-            (tuple):
-            - *col_string (str)* - resolved counter string.
-            - *source_counters (list[str])* - source counters in the col_string
-
-        """
-        recall = False  # boolean to stop recursive calls
-        source_counters = []
-        col_string = col_name
-
-        for find_cdef in self.cdef.keys():
-            # check for all predefined counters
-            search_pattern = r'\b' + find_cdef + r'\b'
-            if re.search(search_pattern, col_string) is not None:
-                if self.cdef[find_cdef] in source_cols:
-                    # this counter definition is a base source counter
-                    source_counters.append(self.cdef[find_cdef])
-                # found a predefined counter
-                # recursive call if predefined counter must be resolved again
-                recall = True
-                # replace the counter definition in the string
-                (col_string, _) = re.subn(search_pattern,
-                                          '(' + self.cdef[find_cdef] + ')', col_string)
-
-        if recall:
-            # do the recursive call
-            col_string, rec_source_counters = self.resolve_counter_name(col_string, source_cols)
-            source_counters.extend(rec_source_counters)
-
-        for find_cdef in source_cols:
-            # check for all base source counters
-            search_pattern = r'\b' + find_cdef + r'\b'
-            if re.search(search_pattern, col_string) is not None:
-                source_counters.append(find_cdef)
-
-        return col_string, source_counters
-
-    def col_string_to_eval_string(self, col_string, array_name='spec_data'):
-        """Use regular expressions in order to generate an evaluateable string
-        from the counter string in order to append the new counter to the
-        spec data.
-
-        Args:
-            col_string (str) : Definition of the counter.
-            mode (int)      : Flag for different modes
-
-        Returns:
-            eval_string (str): Evaluateable string to add the new counter
-                              to the spec data.
-
-        """
-
-        # search for alphanumeric counter names in col_string
-        iterator = re.finditer(
-            r'([0-9]*[a-zA-Z\_]+[0-9]*[a-zA-Z]*)*', col_string)
-        # these are keys which should not be replaced but evaluated
-        math_keys = list(self.math_keys)
-        keys = math_keys.copy()
-
-        for key in iterator:
-            # traverse all found counter names
-            if len(key.group()) > 0:
-                # the match is > 0
-                if not key.group() in keys:
-                    # the counter name is not in the keys list
-
-                    # remember this counter name in the key list in order
-                    # not to replace it again
-                    keys.append(key.group())
-                    # the actual replacement
-                    (col_string, _) = re.subn(r'\b'+key.group()+r'\b',
-                                              array_name + '[\'' + key.group() + '\']', col_string)
-
-        # add 'np.' prefix to numpy functions/math keys
-        for mk in math_keys:
-            if mk != '0x0001FFFF':
-                (col_string, _) = re.subn(r'\b' + mk + r'\b', 'np.' + mk, col_string)
-        return col_string
-
-    def add_custom_counters(self, spec_data, scan_num, source_counters):
-        """Add custom counters to the spec data array.
+    def add_custom_counters(self, source_data, scan_num, source_counters):
+        """Add custom counters to the source data.
         This is a stub for child classes.
 
         Args:
-            spec_data (ndarray) : Data array from the spec scan.
-            scan_num (int)  : Scan number of the spec scan.
-            source_counters list(str) : List of the source counters and custom counters
-                                     from the clist and xcol.
+            source_data (xarray.Dataset): data of the source scan.
+            scan_num (int): scan number of the source scan.
+            source_counters list(str): List of the source counters and custom
+                counters from the clist and xcol.
 
         Returns:
-            spec_data (ndarray): Updated data array from the spec scan.
+            source_data (xarray.Dataset): Updated data of the source scan.
 
         """
-        return spec_data
+        return source_data
 
     def filter_data(self, data):
         """filter_data
 
+        Apply the data filters to the points of the scan data.
+
         Args:
-            data (TYPE): DESCRIPTION.
+            data (xarray.Dataset): input data.
 
         Returns:
-            TYPE: DESCRIPTION.
+            xarray.Dataset: filtered data.
 
         """
-        res = []
+        mask = None
         for data_filter in self.data_filters:
-            name, _ = self.resolve_counter_name(data_filter)
-            idx = eval(self.col_string_to_eval_string(name, array_name='data'))
-            if len(res) == 0:
-                res = idx
-            else:
-                res = np.logical_and(res, idx)
-
-        data_list = []
-        dtype_list = []
-        for name in data.dtype.names:
-            data_list.append(data[name][res])
-            dtype_list.append((name,
-                               data[name][res].dtype,
-                               data[name][res].shape))
-        return np.core.records.fromarrays(data_list, dtype=dtype_list)
+            idx = np.asarray(self.eval_expression(data_filter, data), dtype=bool)
+            mask = idx if mask is None else np.logical_and(mask, idx)
+        if mask is None:
+            return data
+        return data.isel(point=mask)
 
     def get_scan_data(self, scan_num):
-        """
+        """get_scan_data
+
+        Get the data for a scan from the source and applying data filters if
+        enabled.
 
         Args:
-            scan_num (TYPE): DESCRIPTION.
+            scan_num (uint): scan number.
 
         Returns:
-            TYPE: DESCRIPTION.
+            xarray.Dataset: scan data.
 
         """
-        data, meta = self.source.get_scan_data(scan_num)
-        print(meta)
+        data, _ = self.source.get_scan_data(scan_num)
         if self.apply_data_filter:
             data = self.filter_data(data)
         return data
 
     def get_scan_list_data(self, scan_list):
-        """
+        """get_scan_list_data
+
+        Return a list of data sets for a given list of scan numbers.
 
         Args:
-            scan_num (TYPE): DESCRIPTION.
+            scan_list (list[uint]): list of scan numbers.
 
         Returns:
-            TYPE: DESCRIPTION.
+            (tuple):
+            - *data_list (list[xarray.Dataset])* - list of scan data.
+            - *meta_list (list[dict])* - list of scan meta information.
 
         """
         data_list, meta_list = self.source.get_scan_list_data(scan_list)
         if self.apply_data_filter:
-            for i, data in enumerate(data_list):
-                data_list[i] = self.filter_data(data)
-        return data_list
+            data_list = [self.filter_data(data) for data in data_list]
+        return data_list, meta_list
 
-    def avg_N_bin_scans(self, scan_list, xgrid=np.array([]), binning=True):
-        """Averages data defined by the counter list, clist, onto an optional
-        xgrid. If no xgrid is given the x-axis data of the first scan in the
-        list is used instead.
+    def _get_xcol_clist(self, xcol=None, clist=None):
+        """Return the xcol and clist, falling back to the attributes."""
+        xcol = self.xcol if xcol is None else xcol
+        if clist is None:
+            clist = list(self.clist)
+        elif isinstance(clist, dict):
+            clist = list(clist.keys())
+        elif isinstance(clist, str):
+            clist = [clist]
+        if not xcol:
+            raise ValueError('No xcol is defined. Do not know what to evaluate!')
+        # the xcol is evaluated separately
+        clist = [counter for counter in clist if counter != xcol]
+        if len(clist) == 0:
+            raise ValueError('No clist is defined. Do not know what to evaluate!')
+        return xcol, clist
+
+    def _eval_points(self, expression, data, length):
+        """Evaluate a counter expression to one float per point."""
+        values = np.asarray(eval_expression(expression, data, self.math_keys,
+                                            self.ignore_keys), dtype=float)
+        if values.ndim == 0:
+            values = np.full(length, values)
+        elif values.ndim > 1:
+            raise ValueError('The counter \'{:s}\' has more than one value per point. '
+                             'Reduce it to a scalar counter in advance.'.format(expression))
+        return values
+
+    def bin_scans(self, scan_list, xgrid=[], binning=True, xcol=None, clist=None):
+        """bin_scans
+
+        Average and bin the counters of the clist for a list of scans onto an
+        optional xgrid. If no xgrid is given, the x-axis data of the first scan
+        in the list is used instead.
+
+        The edges of the bins are fixed by the grid, see
+        :func:`~pyEvalData.helpers.edges4grid`, and empty bins are removed.
+        The x-values are the mean x-values of the data in each bin and the
+        according grid points are returned as coordinate ``<xcol>_grid``,
+        which is also the dimension of the data.
+
+        The counters of all scans are concatenated before binning. If errors
+        are propagated or Poisson statistics are applied, the binning is done
+        for the source counters and the counters of the clist are calculated
+        afterwards by propagating the errors with the ``uncertainties`` package.
+        Otherwise, the counters of the clist are evaluated for every scan and
+        binned afterwards.
 
         Args:
-            scan_list (List[int])      : List of scan numbers.
-            xgrid (Optional[ndarray]) : Grid to bin the data to -
-                                        default in empty so use the
-                                        x-axis of the first scan.
+            scan_list (list[int]): list of scan numbers.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan.
+            binning (bool, optional): enable binning of data - default is True
+            xcol (str, optional): counter for the x-axis. Defaults to
+                ``self.xcol``.
+            clist (list[str], optional): counters to evaluate. Defaults to
+                ``self.clist``.
 
         Returns:
-            avg_data (ndarray) : Averaged data for the scan list.
-            std_data (ndarray) : Standart derivation of the data for the scan list.
-            err_data (ndarray) : Error of the data for the scan list.
-            name (str)        : Name of the data set.
+            xarray.Dataset: averages, standard deviations (``<counter>_std``),
+            and errors (``<counter>_err``) of all counters and the ``xcol``
+            along the dimension ``<xcol>_grid``.
 
         """
+        xcol, clist = self._get_xcol_clist(xcol, clist)
+        poisson = self.statistic_type == 'poisson'
+        propagate = poisson or self.propagate_errors
+        bin_stat = 'sum' if poisson else 'mean'
+        all_counters = clist + [xcol]
 
-        # generate the name of the data set from the spec file name and scan_list
-        name = self.source.name + " #{0:04d}".format(scan_list[0])
+        data_list, _ = self.get_scan_list_data(scan_list)
 
-        # get the counters which should be evaluated
-        clist = self.get_clist()
-        if not clist:
-            raise Exception('No clist is defined. Do not know what to plot!')
-            return
-        # process also the xcol as counter in order to allow for newly defined xcols
-        if not self.xcol:
-            raise Exception('No xcol is defined. Do not know what to plot!')
-            return
-        if self.xcol not in clist:
-            clist.append(self.xcol)
-
-        source_cols = []
-        concat_data = np.array([])
-
-        data_list = self.get_scan_list_data(scan_list)
-
-        for i, (spec_data, scan_num) in enumerate(zip(data_list, scan_list)):
-            # traverse the scan list and read data
-            # try:
-            #     # try to read the motors and data of this scan
-            #     spec_data = self.get_scan_data(scan_num)
-            # except Exception:
-            #     raise
-            #     print('Scan #' + scan_num + ' not found, skipping')
-
-            if i == 0 or len(source_cols) == 0:  # we need to evaluate this only once
-                # these are the base spec counters which are present in the data
-                # file plus custom counters
-                source_cols = list(
-                    set(list(spec_data.dtype.names) + self.custom_counters))
-
-                # resolve the clist and retrieve the resolves counters and the
-                # necessary base spec counters for error propagation
-                resolved_counters, source_counters = self.traverse_counters(
-                    clist, source_cols)
-
-                # counter names and resolved strings for further calculations
-                if self.statistic_type == 'poisson' or self.propagate_errors:
-                    # for error propagation we just need the base spec counters
-                    # and the xcol
-                    col_names = source_counters[:]
-                    col_strings = source_counters[:]
-                    # add the xcol to both lists
-                    col_names.append(self.xcol)
-                    col_strings.append(resolved_counters[clist.index(self.xcol)])
+        concat_data = collections.defaultdict(list)
+        for i, (source_data, scan_num) in enumerate(zip(data_list, scan_list)):
+            if source_data is None:
+                raise ValueError('Scan #{:d} contains no data!'.format(scan_num))
+            if i == 0:
+                # the source counters present in the data plus custom counters
+                source_cols = list(set(list(source_data.variables) + self.custom_counters))
+                # resolve all counters and retrieve the necessary source counters
+                resolved_counters, source_counters = traverse_counters(
+                    all_counters, self.cdef, source_cols)
+                if propagate:
+                    # bin only the source counters and the xcol
+                    col_names = source_counters + [xcol]
+                    col_strings = source_counters + [resolved_counters[-1]]
                 else:
-                    # we need to average the resolved counters
-                    col_names = clist[:]
-                    col_strings = resolved_counters[:]
-
-                # create the dtype of the return array
-                dtypes = []
-                for col_name in clist:
-                    dtypes.append((col_name, '<f8'))
+                    # evaluate all counters for each scan
+                    col_names = all_counters
+                    col_strings = resolved_counters
 
             # add custom counters if defined
-            spec_data = self.add_custom_counters(spec_data, scan_num, source_counters)
+            source_data = self.add_custom_counters(source_data, scan_num, source_counters)
+            length = source_data.sizes.get('point', 1)
+            evaluated = {}
+            for col_name, col_string in zip(col_names, col_strings):
+                if col_name not in evaluated:
+                    evaluated[col_name] = self._eval_points(col_string, source_data, length)
+            for col_name, values in evaluated.items():
+                concat_data[col_name].append(values)
+            if i == 0 and len(xgrid) == 0:
+                # if no xgrid is given we use the x-data of the first scan instead
+                xgrid = evaluated[xcol]
 
-            data = np.array([])
-            # read data into data array
-            for col_string, col_name in zip(col_strings, col_names):
-                # traverse the counters in the clist and append to data if not
-                # already present
-                eval_string = self.col_string_to_eval_string(
-                    col_string, array_name='spec_data')
+        concat_data = {key: np.concatenate(values) for key, values in concat_data.items()}
+        x_data = concat_data[xcol]
 
-                if len(data) == 0:
-                    data = np.array(eval(eval_string), dtype=[(col_name, float)])
-                elif col_name not in data.dtype.names:
-                    data = eval('np.lib.recfunctions.append_fields(data,\''
-                                + col_name + '\',data=(' + eval_string
-                                + '), dtypes=float, asrecarray=True, usemask=True)')
+        avg_data, std_data, err_data = {}, {}, {}
+        if binning:
+            # the mean x-values in the bins and the grid points of non-empty bins
+            avg_data[xcol], x_grid, err_data[xcol], _, std_data[xcol], _, _, _, _ = bin_data(
+                x_data, x_data, xgrid)
+            if propagate:
+                # propagate errors using the uncertainties package
+                unc_data_err = {}
+                unc_data_std = {}
+                for col in source_counters:
+                    y, _, yerr, _, ystd, _, _, _, _ = bin_data(
+                        concat_data[col], x_data, xgrid, statistic=bin_stat)
+                    # the uncertainty package cannot handle masked arrays
+                    unc_data_std[col] = unumpy.uarray(np.array(y), np.array(ystd))
+                    unc_data_err[col] = unumpy.uarray(np.array(y), np.array(yerr))
 
-            if i > 0:
-                # this is not the first scan in the list so append the data to
-                # the concatenated data array
-                concat_data = np.concatenate((concat_data, data), axis=0)
+                for col_name, col_string in zip(clist, resolved_counters[:-1]):
+                    res_err = self._eval_uncertainties(col_string, unc_data_err,
+                                                       len(x_grid))
+                    res_std = self._eval_uncertainties(col_string, unc_data_std,
+                                                       len(x_grid))
+                    avg_data[col_name] = unumpy.nominal_values(res_err)
+                    err_data[col_name] = unumpy.std_devs(res_err)
+                    std_data[col_name] = unumpy.std_devs(res_std)
             else:
-                concat_data = data
-
-                if len(xgrid) == 0:
-                    # if no xgrid is given we use the xData of the first scan instead
-                    xgrid = concat_data[self.xcol]
-
-        # remove xcol from clist and resolved counters for further treatment
-        del resolved_counters[clist.index(self.xcol)]
-        clist.remove(self.xcol)
-
-        try:
-            # bin the concatenated data to the xgrid
-            # if a custom counter was calculated it might have a different length
-            # than the spec counters which will result in an error while binning data
-            # from a default spec counter and a custom counter.
-            if binning:
-                xgrid_reduced, _, _, _, _, _, _, _, _ = bin_data(
-                    concat_data[self.xcol], concat_data[self.xcol], xgrid)
-            else:
-                xgrid_reduced = xgrid
-            # create empty arrays for averages, std and errors
-            avg_data = np.recarray(np.shape(xgrid_reduced)[0], dtype=dtypes)
-            std_data = np.recarray(np.shape(xgrid_reduced)[0], dtype=dtypes)
-            err_data = np.recarray(np.shape(xgrid_reduced)[0], dtype=dtypes)
-
-            if self.statistic_type == 'poisson':
-                bin_stat = 'sum'
-            else:  # gauss
-                bin_stat = 'mean'
-
-            if binning:
-                if self.statistic_type == 'poisson' or self.propagate_errors:
-                    # propagate errors using the uncertainties package
-
-                    # create empty dict for uncertainties data arrays
-                    unc_data_err = {}
-                    unc_data_std = {}
-
-                    for col in source_counters:
-                        # for all cols in the clist bin the data to the xgrid an calculate
-                        # the averages, stds and errors
-                        y, avg_data[self.xcol], yerr, err_data[self.xcol], ystd, \
-                            std_data[self.xcol], _, _, _ = bin_data(concat_data[col],
-                                                                    concat_data[self.xcol],
-                                                                    xgrid_reduced,
-                                                                    statistic=bin_stat)
-                        # add spec base counters to uncData arrays
-                        # the uncertainty package cannot handle masked arrays
-                        # e.g. for divisions in the clist
-                        # --> convert all base counter results to np.array()
-                        unc_data_std[col] = unumpy.uarray(np.array(y),
-                                                          np.array(ystd))
-                        unc_data_err[col] = unumpy.uarray(np.array(y),
-                                                          np.array(yerr))
-
-                    for col_name, col_string in zip(clist, resolved_counters):
-                        eval_string = self.col_string_to_eval_string(
-                            col_string, array_name='unc_data_err')
-                        temp = eval(eval_string)
-
-                        avg_data[col_name] = unumpy.nominal_values(temp)
-                        err_data[col_name] = unumpy.std_devs(temp)
-
-                        eval_string = self.col_string_to_eval_string(
-                            col_string, array_name='unc_data_std')
-                        temp = eval(eval_string)
-                        std_data[col_name] = unumpy.std_devs(temp)
+                # no error propagation but averaging of individual scans
+                for col in clist:
+                    avg_data[col], _, err_data[col], _, std_data[col], _, _, _, _ = bin_data(
+                        concat_data[col], x_data, xgrid, statistic=bin_stat)
+        else:
+            # no binning
+            avg_data[xcol] = x_data
+            x_grid = x_data
+            for col_name, col_string in zip(clist, resolved_counters[:-1]):
+                if propagate:
+                    avg_data[col_name] = self._eval_points(col_string, concat_data, len(x_data))
                 else:
-                    # no error propagation but averaging of individual scans
-                    for col in clist:
-                        # for all cols in the clist bin the data to the xgrid an calculate
-                        # the averages, stds and errors
-                        avg_data[col], avg_data[self.xcol], err_data[col], \
-                            err_data[self.xcol], std_data[col], std_data[self.xcol], _, _, \
-                            _ = bin_data(concat_data[col],
-                                         concat_data[self.xcol],
-                                         xgrid_reduced,
-                                         statistic=bin_stat)
-            else:
-                for col_name, col_string in zip(clist, resolved_counters):
-                    eval_string = self.col_string_to_eval_string(
-                        col_string, array_name='spec_data')
-                    temp = eval(eval_string)
-                    avg_data[col_name] = temp
-                    avg_data[self.xcol] = concat_data[self.xcol]
-                    err_data[col_name] = 0
-                    err_data[self.xcol] = 0
-                    std_data[col_name] = 0
-                    std_data[self.xcol] = 0
+                    avg_data[col_name] = concat_data[col_name]
+            for col_name in all_counters:
+                err_data[col_name] = np.zeros_like(x_data)
+                std_data[col_name] = np.zeros_like(x_data)
 
-        except Exception:
-            raise
-            print('xcol and ycol must have the same length --> probably you try plotting a custom'
-                  ' counter together with a spec counter')
+        grid = xcol + '_grid'
+        coords = {
+            grid: (grid, x_grid),
+            xcol: (grid, avg_data[xcol]),
+            xcol + '_std': (grid, std_data[xcol]),
+            xcol + '_err': (grid, err_data[xcol]),
+        }
+        data_vars = {}
+        for col_name in clist:
+            data_vars[col_name] = (grid, avg_data[col_name])
+            data_vars[col_name + '_std'] = (grid, std_data[col_name])
+            data_vars[col_name + '_err'] = (grid, err_data[col_name])
 
-        return avg_data, std_data, err_data, name
+        title = self.source.name + ' #{0:04d}'.format(scan_list[0])
+        attrs = {'title': title, 'xcol': xcol, 'counters': clist,
+                 'scan_list': np.asarray(scan_list), 'statistic_type': self.statistic_type,
+                 'propagate_errors': int(self.propagate_errors)}
+        return xr.Dataset(data_vars, coords=coords, attrs=attrs)
 
-    def plot_scans(self, scan_list, ylims=[], xlims=[], fig_size=[], xgrid=[],
-                   yerr='std', xerr='std', norm2one=False, binning=True,
-                   label_text='', title_text='', skip_plot=False, grid_on=True,
-                   ytext='', xtext='', fmt='-o'):
-        """Plot a list of scans from the spec file.
-        Various plot parameters are provided.
-        The plotted data are returned.
+    def _eval_uncertainties(self, expression, data, length):
+        """Evaluate a counter expression with uncertainties."""
+        res = eval_expression(expression, data, self.math_keys, self.ignore_keys,
+                              uncertainties=True)
+        if np.ndim(res) == 0:
+            res = np.full(length, res, dtype=object)
+        return res
+
+    def avg_N_bin_scans(self, scan_list, xgrid=np.array([]), binning=True):
+        """avg_N_bin_scans
+
+        Legacy method (< v2.0.0) of ``bin_scans``, which returns the averages,
+        standard deviations, and errors as ``numpy.recarray``.
 
         Args:
-            scan_list (List[int])        : List of scan numbers.
-            ylims (Optional[ndarray])   : ylim for the plot.
-            xlims (Optional[ndarray])   : xlim for the plot.
-            fig_size (Optional[ndarray]) : Figure size of the figure.
-            xgrid (Optional[ndarray])   : Grid to bin the data to -
-                                          default in empty so use the
-                                          x-axis of the first scan.
-            yerr (Optional[ndarray])    : Type of the errors in y: [err, std, none]
-                                          default is 'std'.
-            xerr (Optional[ndarray])    : Type of the errors in x: [err, std, none]
-                                          default is 'std'.
-            norm2one (Optional[bool])   : Norm transient data to 1 for t < t0
-                                          default is False.
-            label_text (Optional[str])   : Label of the plot - default is none.
-            title_text (Optional[str])   : Title of the figure - default is none.
-            skip_plot (Optional[bool])   : Skip plotting, just return data
-                                          default is False.
-            grid_on (Optional[bool])     : Add grid to plot - default is True.
-            ytext (Optional[str])       : y-Label of the plot - defaults is none.
-            xtext (Optional[str])       : x-Label of the plot - defaults is none.
-            fmt (Optional[str])         : format string of the plot - defaults is -o.
+            scan_list (list[int]): list of scan numbers.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan.
+            binning (bool, optional): enable binning of data - default is True
 
         Returns:
-            y2plot (OrderedDict)    : y-data which was plotted.
-            x2plot (ndarray)        : x-data which was plotted.
-            yerr2plot (OrderedDict) : y-error which was plotted.
-            xerr2plot (ndarray)     : x-error which was plotted.
-            name (str)              : Name of the data set.
+            (tuple):
+            - *avg_data (ndarray)* - averaged data for the scan list.
+            - *std_data (ndarray)* - standard deviation of the data for the scan list.
+            - *err_data (ndarray)* - error of the data for the scan list.
+            - *name (str)* - name of the data set.
 
         """
+        ds = self.bin_scans(scan_list, xgrid=xgrid, binning=binning)
+        xcol = ds.attrs['xcol']
+        counters = ds.attrs['counters'] + [xcol]
+        results = []
+        for suffix in ['', '_std', '_err']:
+            arrays = [ds[counter + suffix].values for counter in counters]
+            results.append(np.rec.fromarrays(arrays, names=counters))
+        return results[0], results[1], results[2], ds.attrs['title']
 
-        # initialize the y-data as ordered dict in order to allow for multiple
-        # counters at the same time
-        y2plot = collections.OrderedDict()
-        yerr2plot = collections.OrderedDict()
+    def scans(self, scan_list, xgrid=[], yerr='std', xerr='std', norm2one=False, binning=True,
+              xcol=None, clist=None):
+        """scans
 
-        # get the averaged data, stds and errors for the scan list and the xgrid
-        avg_data, std_data, err_data, name = self.avg_N_bin_scans(
-            scan_list, xgrid=xgrid, binning=binning)
+        Evaluate a list of scans and return a ``Scans`` object for further
+        plotting and fitting. The data of all scans are averaged and binned
+        onto the ``xgrid``.
 
-        # set the error data
-        if xerr == 'std':
-            xerr_data = std_data
-        elif xerr == 'err':
-            xerr_data = err_data
-        else:
-            xerr_data = np.zeros_like(std_data)
+        Args:
+            scan_list (list[int]): list of scan numbers.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan.
+            yerr (str, optional): type of the errors in y: [err, std, none].
+                Defaults to 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none].
+                Defaults to 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data. Defaults to True.
+            xcol (str, optional): counter for the x-axis. Defaults to
+                ``self.xcol``.
+            clist (list[str], optional): counters to evaluate. Defaults to
+                ``self.clist``.
 
-        if yerr == 'std':
-            yerr_data = std_data
-        elif yerr == 'err':
-            yerr_data = err_data
-        else:
-            yerr_data = np.zeros_like(std_data)
+        Returns:
+            Scans: evaluated data for plotting and fitting.
 
-        # set x-data and errors
-        x2plot = avg_data[self.xcol]
-        xerr2plot = xerr_data[self.xcol]
+        """
+        binned = self.bin_scans(scan_list, xgrid=xgrid, binning=binning, xcol=xcol,
+                                clist=clist)
+        xcol = binned.attrs['xcol']
+        grid = xcol + '_grid'
+        counters = binned.attrs['counters']
+        x_data = binned[xcol].values
 
-        # plot all keys in the clist
-        clist = self.get_clist()
-        for col in clist:
-            # traverse the counter list
+        coords = {grid: (grid, binned[grid].values), xcol: (grid, x_data)}
+        if xerr in ['std', 'err']:
+            coords[xcol + '_err'] = (grid, binned[xcol + '_' + xerr].values)
 
-            # save the counter data and errors in the ordered dictionary
-            y2plot[col] = avg_data[col]
-            yerr2plot[col] = yerr_data[col]
-
+        data_vars = {}
+        for counter in counters:
+            y = binned[counter].values
+            err = binned[counter + '_' + yerr].values if yerr in ['std', 'err'] else None
             if norm2one:
-                # normalize the y-data to 1 for t < t0
-                # just makes sense for delay scans
-                before_zero = y2plot[col][x2plot <= self.t0]
-                y2plot[col] = y2plot[col]/np.mean(before_zero)
-                yerr2plot[col] = yerr2plot[col]/np.mean(before_zero)
+                # normalize the y-data to 1 for x <= t0, e.g. for delay scans
+                norm = np.mean(y[x_data <= self.t0])
+                y = y / norm
+                if err is not None:
+                    err = err / norm
+            data_vars[counter] = (grid, y)
+            if err is not None:
+                data_vars[counter + '_err'] = (grid, err)
+
+        attrs = dict(binned.attrs, yerr=yerr, xerr=xerr, norm2one=int(norm2one))
+        return Scans(xr.Dataset(data_vars, coords=coords, attrs=attrs))
+
+    def sequence(self, scan_sequence, xgrid=[], yerr='std', xerr='std', norm2one=False,
+                 binning=True, label_format='', xcol=None, clist=None, **kwargs):
+        """sequence
+
+        Evaluate a sequence of scan lists, e.g. for different external
+        parameters such as temperature, and return a ``Sequence`` object for
+        further plotting and fitting.
+
+        Args:
+            scan_sequence (list[
+                list/tuple[list[int],
+                int/str]]): sequence of scan lists and parameters.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence for
+                all elements.
+            yerr (str, optional): type of the errors in y: [err, std, none].
+                Defaults to 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none].
+                Defaults to 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data. Defaults to True.
+            label_format (str, optional): format string to generate labels from
+                parameters, e.g. ``'{:.0f} K'``. Defaults to empty string.
+            xcol (str, optional): counter for the x-axis. Defaults to
+                ``self.xcol``.
+            clist (list[str], optional): counters to evaluate. Defaults to
+                ``self.clist``.
+
+        Keyword Args:
+            sequence_type (str): legacy (< v2.0.0) type of the sequence to
+                generate the labels, if no ``label_format`` is given.
+            label_texts (list[str]): explicit labels for each element.
+
+        Returns:
+            Sequence: evaluated data for plotting and fitting.
+
+        """
+        sequence_type = kwargs.pop('sequence_type', '')
+        label_texts = kwargs.pop('label_texts', None)
+        if len(kwargs) > 0:
+            raise TypeError('Unexpected keyword arguments: {:s}'.format(str(list(kwargs))))
+
+        if binning and len(xgrid) == 0:
+            # the first scan of the sequence defines the grid of all elements
+            xgrid = self.scans([scan_sequence[0][0][0]], binning=False, xcol=xcol,
+                               clist=clist).x2plot
+
+        scans_list = []
+        parameters = []
+        for scan_list, parameter in scan_sequence:
+            scans_list.append(self.scans(scan_list, xgrid=xgrid, yerr=yerr, xerr=xerr,
+                                         norm2one=norm2one, binning=binning, xcol=xcol,
+                                         clist=clist))
+            parameters.append(parameter)
+
+        if label_texts is None and len(label_format) == 0 and len(sequence_type) > 0:
+            label_texts = _legacy_label_texts(scan_sequence, sequence_type)
+
+        return Sequence(parameters, scans_list, label_format=label_format,
+                        label_texts=label_texts)
+
+    # legacy methods (< v2.0.0)
+
+    def eval_scans(self, scan_list, xgrid=[], yerr='std', xerr='std', norm2one=False,
+                   binning=True):
+        """eval_scans
+
+        Legacy method (< v2.0.0) to evaluate a list of scans.
+        Use ``scans()`` instead.
+
+        Args:
+            scan_list (list[int]): list of scan numbers.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data - default is True
+
+        Returns:
+            (tuple):
+            - *y2plot (OrderedDict)* - evaluated y-data.
+            - *x2plot (ndarray)* -evaluated x-data.
+            - *yerr2plot (OrderedDict)* - evaluated y-error.
+            - *xerr2plot (ndarray)* - evaluated x-error.
+            - *name (str)* - name of the data set.
+
+        """
+        scans = self.scans(scan_list, xgrid=xgrid, yerr=yerr, xerr=xerr, norm2one=norm2one,
+                           binning=binning)
+        return scans.y2plot, scans.x2plot, scans.yerr2plot, scans.xerr2plot, scans.name
+
+    def eval_scan_sequence(self, scan_sequence, xgrid=[], yerr='std', xerr='std', norm2one=False,
+                           binning=True):
+        """eval_scan_sequence
+
+        Legacy method (< v2.0.0) to evaluate a scan sequence.
+        Use ``sequence()`` instead.
+
+        Args:
+            scan_sequence (list[
+                list/tuple[list[int],
+                int/str]]): sequence of scan lists and parameters.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data - default is True
+
+        Returns:
+            (tuple):
+            - *sequence_data (OrderedDict)* - dictionary of the averaged scan data.
+            - *parameters (list[str, float])* - parameters of the sequence.
+            - *names (list[str])* - list of names of each data set.
+
+        """
+        sequence = self.sequence(scan_sequence, xgrid=xgrid, yerr=yerr, xerr=xerr,
+                                 norm2one=norm2one, binning=binning)
+        return sequence.legacy_data, sequence.parameters, sequence.names
+
+    def plot_scans(self, scan_list, xgrid=[], yerr='std', xerr='std', norm2one=False,
+                   binning=True, label_text='', fmt='-o', plot_separate=False, skip_plot=False,
+                   **kwargs):
+        """plot_scans
+
+        Legacy method (< v2.0.0) to plot a list of scans.
+        Use ``scans().plot()`` instead.
+
+        Args:
+            scan_list (list[int]): list of scan numbers.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data - default is True
+            label_text (str, optional): Label of the plot - default is none.
+            fmt (str, optional): format string of the plot - defaults to '-o'.
+            plot_separate (bool, optional): use separate subplots for different
+                counters. Defaults to False.
+            skip_plot (bool, optional): skip plotting. Defaults to False.
+
+        Keyword Args:
+            ylims, xlims, fig_size, title_text, grid_on, ytext, xtext: legacy
+                plotting arguments. Other keyword arguments are passed to
+                matplotlib.
+
+        Returns:
+            (tuple):
+            - *y2plot (OrderedDict)* - y-data which was plotted.
+            - *x2plot (ndarray)* - x-data which was plotted.
+            - *yerr2plot (OrderedDict)* - y-error which was plotted.
+            - *xerr2plot (ndarray)* - x-error which was plotted.
+            - *name (str)* - Name of the data set.
+
+        """
+        legacy_opts = _pop_legacy_plot_kwargs(kwargs)
+        scans = self.scans(scan_list, xgrid=xgrid, yerr=yerr, xerr=xerr, norm2one=norm2one,
+                           binning=binning)
+        if not skip_plot:
+            scans.plot(label_text=label_text, fmt=fmt, plot_separate=plot_separate, **kwargs)
+            _apply_legacy_plot_kwargs(legacy_opts)
+
+        return scans.y2plot, scans.x2plot, scans.yerr2plot, scans.xerr2plot, scans.name
+
+    def plot_scan_sequence(self, scan_sequence, xgrid=[], yerr='std', xerr='std',
+                           norm2one=False, binning=True, label_format='', fmt='-o',
+                           plot_separate=False, show_single=False, skip_plot=False,
+                           sequence_type='', label_text='', **kwargs):
+        """plot_scan_sequence
+
+        Legacy method (< v2.0.0) to plot a scan sequence.
+        Use ``sequence().plot()`` instead.
+
+        Args:
+            scan_sequence (list[
+                list/tuple[list[int],
+                int/str]]): sequence of scan lists and parameters.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data - default is True
+            label_format (str, optional): format string to generate labels from
+                parameters. Defaults to empty string.
+            fmt (str, optional): format string of the plot - defaults to '-o'.
+            plot_separate (bool, optional): use separate subplots for different
+                counters. Defaults to False.
+            show_single (bool, optional): show single figure for each sequence
+                element.
+            skip_plot (bool, optional): skip plotting. Defaults to False.
+            sequence_type (str, optional): legacy type of the sequence for the
+                labels, e.g. 'temperature' or 'text'.
+            label_text (list[str], optional): legacy explicit labels for each
+                element of the sequence.
+
+        Returns:
+            (tuple):
+            - *sequence_data (OrderedDict)* - dictionary of the averaged scan data.
+            - *parameters (list[str, float])* - parameters of the sequence.
+            - *names (list[str])* - list of names of each data set.
+            - *label_texts (list[str])* - list of labels for each data set.
+
+        """
+        legacy_opts = _pop_legacy_plot_kwargs(kwargs)
+        sequence = self.sequence(scan_sequence, xgrid=xgrid, yerr=yerr, xerr=xerr,
+                                 norm2one=norm2one, binning=binning, label_format=label_format,
+                                 sequence_type=sequence_type,
+                                 label_texts=list(label_text) if len(label_text) > 0 else None)
+        if not skip_plot:
+            sequence.plot(fmt=fmt, plot_separate=plot_separate, show_single=show_single,
+                          **kwargs)
+            if not show_single:
+                # the single figures are already shown
+                _apply_legacy_plot_kwargs(legacy_opts)
+
+        return sequence.legacy_data, sequence.parameters, sequence.names, sequence.label_texts
+
+    def fit_scans(self, scan_list, mod, pars, xgrid=[], yerr='std', xerr='std', norm2one=False,
+                  binning=True, fmt='o', select='', fit_report=0, weights=False,
+                  fit_method='leastsq', nan_policy='propagate', skip_plot=False,
+                  offset_t0=False, plot_separate=False, **kwargs):
+        """fit_scans
+
+        Legacy method (< v2.0.0) to evaluate, fit, and plot a list of scans.
+        It is a wrapper of ``fit_scan_sequence`` for a single element.
+        Use ``scans().fit()`` instead.
+
+        Args:
+            scan_list (list[int]): list of scan numbers.
+            mod (lmfit.Model): fit model.
+            pars (lmfit.Parameters): fit parameters.
+
+        Keyword Args:
+            see ``fit_scan_sequence``.
+
+        Returns:
+            (tuple):
+            - *res (dict)* - fit result dictionary.
+            - *parameters (list[str, float])* - parameters of the sequence.
+            - *sequence_data (OrderedDict)* - dictionary of the averaged scan data.
+
+        """
+        kwargs.setdefault('sequence_type', 'text')
+        return self.fit_scan_sequence(
+            [(scan_list, kwargs.pop('label_text', ''))], mod, pars, xgrid=xgrid, yerr=yerr,
+            xerr=xerr, norm2one=norm2one, binning=binning, fmt=fmt, select=select,
+            fit_report=fit_report, weights=weights, fit_method=fit_method,
+            nan_policy=nan_policy, skip_plot=skip_plot, offset_t0=offset_t0,
+            plot_separate=plot_separate, **kwargs)
+
+    def fit_scan_sequence(self, scan_sequence, mod, pars, xgrid=[], yerr='std', xerr='std',
+                          norm2one=False, binning=True, label_format='', fmt='o', select='',
+                          fit_report=0, weights=False, fit_method='leastsq', nan_policy='propagate',
+                          last_res_as_par=False, skip_plot=False, offset_t0=False,
+                          plot_separate=False, show_single=False, sequence_type='',
+                          label_text='', **kwargs):
+        """fit_scan_sequence
+
+        Legacy method (< v2.0.0) to evaluate, fit, and plot a scan sequence.
+        Use ``sequence().fit()`` instead.
+
+        Args:
+            scan_sequence (list[
+                list/tuple[list[int],
+                int/str]]): sequence of scan lists and parameters.
+            mod (lmfit.Model|dict|list): fit model, see ``Sequence.fit()``.
+            pars (lmfit.Parameters|dict|list): fit parameters, see
+                ``Sequence.fit()``.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data. Defaults to True.
+            label_format (str, optional): format string to generate labels from
+                parameters. Defaults to empty string.
+            fmt (str, optional): format string of the plot - defaults to 'o'.
+            select (str, optional): evaluatable string to select x-range, e.g.
+                ``'x2plot < 10'``. Defaults to empty string.
+            fit_report (uint, optional): Default is 0 - no report. 1 - fit
+                results. 2 - fit results and correlations.
+            weights (bool, optional): enable weighting by inverse of errors.
+                Defaults to False.
+            fit_method (str, optional): lmfit's fit method. Defaults to 'leastsq'.
+            nan_policy (str, optional): lmfit's NaN policy. Defaults to 'propagate'.
+            last_res_as_par (bool, optional): use last fit result as start value
+                for next fit. Defaults to False.
+            skip_plot (bool, optional): Skip plotting. Defaults to False.
+            offset_t0 (bool, optional): offset plot by t0 parameter of the fit
+                results. Defaults to False.
+            plot_separate (bool, optional): use separate subplots for different
+                counters. Defaults to False.
+            show_single (bool, optional): show single figure for each sequence
+                element.
+            sequence_type (str, optional): legacy type of the sequence for the
+                labels, e.g. 'temperature' or 'text'.
+            label_text (list[str], optional): legacy explicit labels for each
+                element of the sequence.
+
+        Returns:
+            (tuple):
+            - *res (dict)* - fit result dictionary.
+            - *parameters (list[str, float])* - parameters of the sequence.
+            - *sequence_data (OrderedDict)* - dictionary of the averaged scan data.
+
+        """
+        legacy_opts = _pop_legacy_plot_kwargs(kwargs)
+        sequence = self.sequence(scan_sequence, xgrid=xgrid, yerr=yerr, xerr=xerr,
+                                 norm2one=norm2one, binning=binning, label_format=label_format,
+                                 sequence_type=sequence_type,
+                                 label_texts=list(label_text) if len(label_text) > 0 else None)
+
+        sequence.fit(mod, pars, select=select, report=fit_report, weights=weights,
+                     fit_method=fit_method, nan_policy=nan_policy,
+                     last_res_as_par=last_res_as_par)
+
+        if not skip_plot:
+            sequence.plot(fmt=fmt, plot_separate=plot_separate, show_single=show_single,
+                          offset_t0=offset_t0, **kwargs)
+            if not show_single:
+                # the single figures are already shown
+                _apply_legacy_plot_kwargs(legacy_opts)
+
+        return sequence.legacy_fit_results, sequence.parameters, sequence.legacy_data
+
+    def export_scan_sequence(self, scan_sequence, path, fileName, yerr='std', xerr='std',
+                             xgrid=[], norm2one=False, binning=True, **kwargs):
+        """export_scan_sequence
+
+        Legacy method (< v2.0.0) to export the data of each element of a scan
+        sequence as individual text file. Use ``sequence().to_xarray()`` and the
+        export methods of ``xarray``, e.g. ``to_netcdf()`` or
+        ``to_dataframe().to_csv()``, instead.
+
+        Args:
+            scan_sequence (list[
+                list/tuple[list[int],
+                int/str]]): sequence of scan lists and parameters.
+            path (str): path of the file to export to.
+            fileName (str): name of the file to export to.
+            yerr (str, optional): type of the errors in y: [err, std, none]
+                default is 'std'.
+            xerr (str, optional): type of the errors in x: [err, std, none]
+                default is 'std'.
+            xgrid (ndarray, optional): grid to bin the data to - default is
+                empty so use the x-axis of the first scan of the sequence.
+            norm2one (bool, optional): normalize transient data to 1 for
+                ``xcol <= t0``. Defaults to False.
+            binning (bool, optional): enable binning of data - default is True
+
+        """
+        sequence_data, _, _, label_texts = self.plot_scan_sequence(
+            scan_sequence, xgrid=xgrid, yerr=yerr, xerr=xerr, norm2one=norm2one,
+            binning=binning, skip_plot=True, **kwargs)
+        for i, label_text in enumerate(label_texts):
+            header = ''
+            save_data = []
+            for counter in sequence_data:
+                header = header + counter + '\t '
+                values = sequence_data[counter][i]
+                if values is None:
+                    values = np.zeros_like(sequence_data[self.xcol][i])
+                save_data.append(values)
+            np.savetxt('{:s}/{:s}_{:s}.dat'.format(path, fileName,
+                                                   ''.join(x for x in label_text if x.isalnum())),
+                       np.r_[save_data].T, delimiter='\t', header=header)
+
+
+def _legacy_label_texts(scan_sequence, sequence_type):
+    """Generate the labels of a sequence by the legacy ``sequence_type``."""
+    label_texts = []
+    for i, (scan_list, parameter) in enumerate(scan_sequence):
+        if sequence_type in _SEQUENCE_TYPE_FORMATS:
+            label_texts.append(_SEQUENCE_TYPE_FORMATS[sequence_type].format(parameter))
+        elif sequence_type == 'scans':
+            label_texts.append(str(scan_list))
+        elif sequence_type == 'none':
+            label_texts.append('')
+        else:
+            label_texts.append('#{}'.format(i + 1))
+    return label_texts
+
+
+class Scans(Result):
+    """Scans
+
+    This :class:`~pyEvalData.result.Result` holds the evaluated data of a list
+    of scans for a given set of counters, which are accessed by their names,
+    e.g. ``scans['abs_mag']``. The errors of the counters are stored as
+    ``<counter>_err``. The coordinates are the mean x-values ``<xcol>`` of the
+    bins, their errors ``<xcol>_err``, and the grid points ``<xcol>_grid`` of
+    the bins, which is the dimension of the data.
+
+    The `Scans` objects have no access to their parent `Evaluation` objects
+    and are solely meant as containers for storing, fitting, and plotting
+    evaluated data. The methods ``fit()`` and ``plot()`` return the object
+    itself, so they can be chained.
+
+    Args:
+        dataset (xarray.Dataset): evaluated data.
+
+    """
+
+    def __init__(self, dataset):
+        super().__init__(dataset=dataset)
+        self.log = logging.getLogger(__name__)
+        self._fit_result = None
+
+    @property
+    def name(self):
+        """str: name of the data set, alias of the title."""
+        return self.title
+
+    @property
+    def xcol(self):
+        """str: name of the x-axis."""
+        return self.attrs['xcol']
+
+    @property
+    def grid(self):
+        """str: name of the grid coordinate and dimension of the data."""
+        return self.xcol + '_grid'
+
+    @property
+    def clist(self):
+        """list[str]: evaluated counters."""
+        return list(self.attrs['counters'])
+
+    @property
+    def x2plot(self):
+        """ndarray: x-data."""
+        return self._ds[self.xcol].values
+
+    @property
+    def xerr2plot(self):
+        """ndarray: x-errors or None."""
+        name = self.xcol + '_err'
+        return self._ds[name].values if name in self._ds.coords else None
+
+    @property
+    def y2plot(self):
+        """OrderedDict: y-data of all counters."""
+        return collections.OrderedDict(
+            (counter, self._ds[counter].values) for counter in self.clist)
+
+    @property
+    def yerr2plot(self):
+        """OrderedDict: y-errors of all counters, None for no errors."""
+        res = collections.OrderedDict()
+        for counter in self.clist:
+            name = counter + '_err'
+            res[counter] = self._ds[name].values if name in self._ds else None
+        return res
+
+    def fit(self, mod, pars, select='', report=0, weights=False, fit_method='leastsq',
+            nan_policy='propagate', start_values=None):
+        """fit
+
+        Fit all counters using `lmfit` models and parameters. Sets the
+        `fit_result` attribute.
+
+        Args:
+            mod (lmfit.Model|dict): fit model or a ``dict`` with the models
+                by counter name.
+            pars (lmfit.Parameters|dict): fit parameters, same as ``mod``.
+                The parameters are not altered.
+            select (str|ndarray, optional): boolean array or evaluatable string
+                to select the x-range for fitting, e.g. ``'x2plot < 10'``. The
+                names ``x2plot``, ``y2plot``, ``xerr2plot``, and ``yerr2plot``
+                as well as the ``xcol`` are available. Defaults to empty string.
+            report (uint, optional): Default is 0 - print no report.
+                1 - print fit results. 2 - print fit results and correlations.
+            weights (bool, optional): enable weighting by inverse of errors.
+                Defaults to False.
+            fit_method (str, optional): lmfit's fit method. Defaults to 'leastsq'.
+            nan_policy (str, optional): lmfit's NaN policy. Defaults to 'propagate'.
+            start_values (dict{str:dict{str:float}}, optional): start values
+                of the varying parameters by counter. Defaults to None.
+
+        Returns:
+            Scans: current object.
+
+        """
+        clist = self.clist
+        results = []
+        for counter in clist:
+            _mod = _select_counter(mod, counter)
+            _pars = _select_counter(pars, counter).copy()
+            if start_values is not None and counter in start_values:
+                for pname, value in start_values[counter].items():
+                    # fixed and constrained parameters keep their values
+                    if pname in _pars and _pars[pname].vary and not _pars[pname].expr:
+                        _pars[pname].value = value
+
+            x2plot = self.x2plot
+            y2plot = self._ds[counter].values
+            yerr2plot = self.yerr2plot[counter]
+            xerr2plot = self.xerr2plot
+            if yerr2plot is None:
+                yerr2plot = np.zeros_like(y2plot)
+            if xerr2plot is None:
+                xerr2plot = np.zeros_like(x2plot)
+
+            sel = self._select(select, x2plot, y2plot, xerr2plot, yerr2plot)
+            # remove nans
+            sel = sel & ~np.isnan(y2plot)
+            x, y, yerr = x2plot[sel], y2plot[sel], yerr2plot[sel]
+
+            if weights:
+                out = _mod.fit(y, _pars, x=x, weights=1/yerr, method=fit_method,
+                               nan_policy=nan_policy)
+            else:
+                out = _mod.fit(y, _pars, x=x, method=fit_method, nan_policy=nan_policy)
+
+            res = {}
+            for pname in out.params:
+                res[pname] = out.params[pname].value
+                stderr = out.params[pname].stderr
+                res[pname + '_err'] = np.nan if stderr is None else stderr
+            res['chisqr'] = out.chisqr
+            res['redchi'] = out.redchi
+            res['com'] = np.sum(y*x)/np.sum(y)
+            res['sum'] = np.sum(y)
+            res['integral'] = _trapezoid(y, x=x)
+            res['fit'] = out
+            results.append(res)
+
+        self.fit_result = FitResult('fit result: ' + self.title,
+                                    dataset=_fit_results_to_dataset(clist, results))
+
+        if report == 1:
+            self.print_fit_report(full=False)
+        elif report == 2:
+            self.print_fit_report(full=True)
+
+        return self
+
+    def _select(self, select, x2plot, y2plot, xerr2plot, yerr2plot):
+        """Evaluate the select statement for fitting."""
+        if isinstance(select, str):
+            if select == '':
+                return np.ones_like(y2plot, dtype=bool)
+            namespace = {'x2plot': x2plot, 'y2plot': y2plot, 'xerr2plot': xerr2plot,
+                         'yerr2plot': yerr2plot, 'np': np}
+            if self.xcol.isidentifier():
+                namespace[self.xcol] = x2plot
+            return np.asarray(eval(select, namespace), dtype=bool)
+        return np.asarray(select, dtype=bool)
+
+    def plot(self, label_text='', fmt=None, plot_separate=False, offset_t0=False, **kwargs):
+        """plot
+
+        Plot the data set. If a `fit_result` is available, it is plotted on top
+        of the data.
+
+        Args:
+            label_text (str, optional): label of the plot - default is none.
+            fmt (str, optional): format string of the plot. Defaults to '-o'
+                and 'o' if a fit result is available.
+            plot_separate (bool, optional): use separate subplots for different
+                counters. Defaults to False.
+            offset_t0 (bool, optional): offset plot by t0 parameter of the fit
+                results. Defaults to False.
+            **kwargs: passed to ``matplotlib.pyplot.errorbar``.
+
+        Returns:
+            Scans: current object.
+
+        """
+        has_fit = self._fit_result is not None
+        if fmt is None:
+            fmt = 'o' if has_fit else '-o'
+
+        clist = self.clist
+        if plot_separate:
+            # the name as title of the figure and the counters as titles of
+            # the subplots, which are arranged without overlap
+            fig = plt.gcf()
+            fig.suptitle(self.name)
+            fig.set_layout_engine('constrained')
+        for i, counter in enumerate(clist):
+            title = self.name
+            if plot_separate:
+                # use subplot for separate plotting
+                plt.subplot(1, len(clist), i+1)
+                title = counter
 
             if len(label_text) == 0:
                 # if no label_text is given use the counter name
-                lt = col
+                lt = counter
+            elif len(clist) > 1 and not plot_separate:
+                # for multiple counters add the counter name to the label
+                lt = label_text + ' | ' + counter
             else:
-                if len(clist) > 1:
-                    # for multiple counters add the counter name to the label
-                    lt = label_text + ' | ' + col
-                else:
-                    # for a single counter just use the label_text
-                    lt = label_text
+                lt = label_text
 
-            if not skip_plot:
-                # plot the errorbar for each counter
-                if (xerr == 'none') & (yerr == 'none'):
-                    plt.plot(x2plot, y2plot[col], fmt, label=lt)
-                else:
-                    plt.errorbar(
-                        x2plot, y2plot[col], fmt=fmt, label=lt,
-                        xerr=xerr2plot, yerr=yerr2plot[col])
+            offset_x = 0
+            if has_fit and offset_t0:
+                try:
+                    offset_x = float(self._fit_result._ds['t0'].sel(counter=counter))
+                except KeyError:
+                    self.log.warning('No parameter \'t0\' present in model!')
 
-        if not skip_plot:
-            # add a legend, labels, title and set the limits and grid
-            plt.legend(frameon=True, loc=0, numpoints=1)
+            plot = plt.errorbar(self.x2plot-offset_x, self._ds[counter].values, fmt=fmt,
+                                label=lt, xerr=_abs_err(self.xerr2plot),
+                                yerr=_abs_err(self.yerr2plot[counter]), **kwargs)
+
+            if has_fit:
+                x_fit = np.linspace(np.nanmin(self.x2plot), np.nanmax(self.x2plot), 10000)
+                fit = self._fit_result._ds['fit'].sel(counter=counter).item()
+                plt.plot(x_fit-offset_x, fit.eval(x=x_fit), '-', lw=2, alpha=1,
+                         color=plot[0].get_color())
+
             plt.xlabel(self.xcol)
-            if xlims:
-                plt.xlim(xlims)
-            if ylims:
-                plt.ylim(ylims)
-            if len(title_text) > 0:
-                plt.title(title_text)
-            else:
-                plt.title(name)
-            if len(xtext) > 0:
-                plt.xlabel(xtext)
+            plt.title(title)
+            plt.legend(frameon=True, loc=0, numpoints=1)
 
-            if len(ytext) > 0:
-                plt.ylabel(ytext)
+        return self
 
-            if grid_on:
-                plt.grid(True)
+    def print_fit_report(self, full=False):
+        """print_fit_report
 
-        return y2plot, x2plot, yerr2plot, xerr2plot, name
-
-    def plot_mesh_scan(self, scan_num, skip_plot=False, grid_on=False, ytext='', xtext='',
-                       levels=20, cbar=True):
-        """Plot a single mesh scan from the spec file.
-        Various plot parameters are provided.
-        The plotted data are returned.
+        Print the fit results as table.
 
         Args:
-            scan_num (int)               : Scan number of the spec scan.
-            skip_plot (Optional[bool])   : Skip plotting, just return data
-                                          default is False.
-            grid_on (Optional[bool])     : Add grid to plot - default is False.
-            ytext (Optional[str])       : y-Label of the plot - defaults is none.
-            xtext (Optional[str])       : x-Label of the plot - defaults is none.
-            levels (Optional[int])      : levels of contour plot - defaults is 20.
-            cbar (Optional[bool])       : Add colorbar to plot - default is True.
-
-        Returns:
-            xx, yy, zz              : x,y,z data which was plotted
+            full (bool, optional): print also the full ``lmfit`` reports
+                including correlations. Defaults to False.
 
         """
-
-        from matplotlib.mlab import griddata
-        from matplotlib import gridspec
-
-        # read data from spec file
-        try:
-            # try to read data of this scan
-            spec_data = self.get_scan_data(scan_num)
-        except Exception:
-            print('Scan #' + int(scan_num) + ' not found, skipping')
-
-        dt = spec_data.dtype
-        dt = dt.descr
-
-        xmotor = dt[0][0]
-        ymotor = dt[1][0]
-
-        X = spec_data[xmotor]
-        Y = spec_data[ymotor]
-
-        xx = np.sort(np.unique(X))
-        yy = np.sort(np.unique(Y))
-
-        clist = self.get_clist()
-
-        if len(clist) > 1:
-            print('WARNING: Only the first counter of the clist is plotted.')
-
-        Z = spec_data[clist[0]]
-
-        zz = griddata(X, Y, Z, xx, yy, interp='linear')
-
-        if not skip_plot:
-
-            if cbar:
-                gs = gridspec.GridSpec(4, 2,
-                                       width_ratios=[3, 1],
-                                       height_ratios=[0.2, 0.1, 1, 3]
-                                       )
-                k = 4
-            else:
-                gs = gridspec.GridSpec(2, 2,
-                                       width_ratios=[3, 1],
-                                       height_ratios=[1, 3]
-                                       )
-                k = 0
-
-            ax1 = plt.subplot(gs[0+k])
-
-            plt.plot(xx, np.mean(zz, 0), label='mean')
-
-            plt.plot(xx, zz[np.argmax(np.mean(zz, 1)), :], label='peak')
-
-            plt.xlim([min(xx), max(xx)])
-            plt.legend(loc=0)
-            ax1.xaxis.tick_top()
-            if grid_on:
-                plt.grid(True)
-
-            plt.subplot(gs[2+k])
-
-            plt.contourf(xx, yy, zz, levels, cmap='viridis')
-
-            plt.xlabel(xmotor)
-            plt.ylabel(ymotor)
-
-            if len(xtext) > 0:
-                plt.xlabel(xtext)
-
-            if len(ytext) > 0:
-                plt.ylabel(ytext)
-
-            if grid_on:
-                plt.grid(True)
-
-            if cbar:
-                cb = plt.colorbar(cax=plt.subplot(
-                    gs[0]), orientation='horizontal')
-                cb.ax.xaxis.set_ticks_position('top')
-                cb.ax.xaxis.set_label_position('top')
-
-            ax4 = plt.subplot(gs[3+k])
-
-            plt.plot(np.mean(zz, 1), yy)
-            plt.plot(zz[:, np.argmax(np.mean(zz, 0))], yy)
-            plt.ylim([np.min(yy), np.max(yy)])
-
-            ax4.yaxis.tick_right()
-            if grid_on:
-                plt.grid(True)
-
-        return xx, yy, zz
-
-    def plot_scan_sequence(self, scan_sequence, ylims=[], xlims=[], fig_size=[],
-                           xgrid=[], yerr='std', xerr='std', norm2one=False,
-                           binning=True, sequence_type='', label_text='',
-                           title_text='', skip_plot=False, grid_on=True, ytext='',
-                           xtext='', fmt='-o'):
-        """Plot a list of scans from the spec file.
-        Various plot parameters are provided.
-        The plotted data are returned.
-
-        Args:
-            scan_sequence (List[
-                List/Tuple[List[int],
-                int/str]])              : Sequence of scan lists and parameters.
-            ylims (Optional[ndarray])   : ylim for the plot.
-            xlims (Optional[ndarray])   : xlim for the plot.
-            fig_size (Optional[ndarray]) : Figure size of the figure.
-            xgrid (Optional[ndarray])   : Grid to bin the data to -
-                                          default in empty so use the
-                                          x-axis of the first scan.
-            yerr (Optional[ndarray])    : Type of the errors in y: [err, std, none]
-                                          default is 'std'.
-            xerr (Optional[ndarray])    : Type of the errors in x: [err, std, none]
-                                          default is 'std'.
-            norm2one (Optional[bool])   : Norm transient data to 1 for t < t0
-                                          default is False.
-            sequence_type (Optional[str]): Type of the sequence: [fluence, delay,
-                                          energy, theta, position, voltage, none,
-                                          text] - default is enumeration.
-            label_text (Optional[str])   : Label of the plot - default is none.
-            title_text (Optional[str])   : Title of the figure - default is none.
-            skip_plot (Optional[bool])   : Skip plotting, just return data
-                                          default is False.
-            grid_on (Optional[bool])     : Add grid to plot - default is True.
-            ytext (Optional[str])       : y-Label of the plot - defaults is none.
-            xtext (Optional[str])       : x-Label of the plot - defaults is none.
-            fmt (Optional[str])         : format string of the plot - defaults is -o.
-
-        Returns:
-            sequence_data (OrderedDict) : Dictionary of the averaged scan data.
-            parameters (List[str, float]) : Parameters of the sequence.
-            names (List[str])          : List of names of each data set.
-            label_texts (List[str])     : List of labels for each data set.
-
-        """
-
-        # initialize the return data
-        sequence_data = collections.OrderedDict()
-        names = []
-        label_texts = []
-        parameters = []
-
-        for i, (scan_list, parameter) in enumerate(scan_sequence):
-            # traverse the scan sequence
-
-            parameters.append(parameter)
-            # format the parameter as label text of this plot if no label text
-            # is given
-            if len(label_text) == 0:
-                if sequence_type == 'fluence':
-                    lt = str.format('{:.2f}  mJ/cm²', parameter)
-                elif sequence_type == 'delay':
-                    lt = str.format('{:.2f}  ps', parameter)
-                elif sequence_type == 'energy':
-                    lt = str.format('{:.2f}  eV', parameter)
-                elif sequence_type == 'theta':
-                    lt = str.format('{:.2f}  deg', parameter)
-                elif sequence_type == 'temperature':
-                    lt = str.format('{:.2f}  K', parameter)
-                elif sequence_type == 'position':
-                    lt = str.format('{:.2f}  mm', parameter)
-                elif sequence_type == 'voltage':
-                    lt = str.format('{:.2f}  V', parameter)
-                elif sequence_type == 'current':
-                    lt = str.format('{:.2f}  A', parameter)
-                elif sequence_type == 'scans':
-                    lt = str(scan_list)
-                elif sequence_type == 'none':
-                    # no parameter for single scans
-                    lt = ''
-                elif sequence_type == 'text':
-                    # parameter is a string
-                    lt = parameter
-                else:
-                    # no sequence type is given --> enumerate
-                    lt = str.format('#{}', i+1)
-            else:
-                lt = label_text[i]
-
-            # get the plot data for the scan list
-            y2plot, x2plot, yerr2plot, xerr2plot, name = self.plot_scans(
-                scan_list,
-                ylims=ylims,
-                xlims=xlims,
-                fig_size=fig_size,
-                xgrid=xgrid,
-                yerr=yerr,
-                xerr=xerr,
-                norm2one=norm2one,
-                binning=binning,
-                label_text=lt,
-                title_text=title_text,
-                skip_plot=skip_plot,
-                grid_on=grid_on,
-                ytext=ytext,
-                xtext=xtext,
-                fmt=fmt
-            )
-
-            if self.xcol not in sequence_data.keys():
-                # if the xcol is not in the return data dict - add the key
-                sequence_data[self.xcol] = []
-                sequence_data[self.xcol + 'Err'] = []
-
-            # add the x-axis data to the return data dict
-            sequence_data[self.xcol].append(x2plot)
-            sequence_data[self.xcol + 'Err'].append(xerr2plot)
-
-            for counter in y2plot:
-                # traverse all counters in the data set
-                if counter not in sequence_data.keys():
-                    # if the counter is not in the return data dict - add the key
-                    sequence_data[counter] = []
-                    sequence_data[counter + 'Err'] = []
-
-                # add the counter data to the return data dict
-                sequence_data[counter].append(y2plot[counter])
-                sequence_data[counter + 'Err'].append(yerr2plot[counter])
-
-            # append names and labels to their lists
-            names.append(name)
-            label_texts.append(lt)
-
-        return sequence_data, parameters, names, label_texts
-
-    def export_scan_sequence(self, scan_sequence, path, fileName, yerr='std',
-                             xerr='std', xgrid=[], norm2one=False, binning=True):
-        """Exports spec data for each scan list in the sequence as individual file.
-
-        Args:
-            scan_sequence (List[
-                List/Tuple[List[int],
-                int/str]])              : Sequence of scan lists and parameters.
-            path (str)                  : Path of the file to export to.
-            fileName (str)              : Name of the file to export to.
-            yerr (Optional[ndarray])    : Type of the errors in y: [err, std, none]
-                                          default is 'std'.
-            xerr (Optional[ndarray])    : Type of the errors in x: [err, std, none]
-                                          default is 'std'.
-            xgrid (Optional[ndarray])   : Grid to bin the data to -
-                                          default in empty so use the
-                                          x-axis of the first scan.
-            norm2one (Optional[bool])   : Norm transient data to 1 for t < t0
-                                          default is False.
-
-        """
-        # get scan_sequence data without plotting
-        sequence_data, parameters, names, label_texts = self.plot_scan_sequence(
-            scan_sequence,
-            xgrid=xgrid,
-            yerr=yerr,
-            xerr=xerr,
-            norm2one=norm2one,
-            binning=binning,
-            skip_plot=True)
-
-        for i, label_text in enumerate(label_texts):
-            # travserse the sequence
-
-            header = ''
-            saveData = []
-            for counter in sequence_data:
-                # travserse all counters in the data
-
-                # build the file header
-                header = header + counter + '\t '
-                # build the data matrix
-                saveData.append(sequence_data[counter][i])
-
-            # save data with header to text file
-            np.savetxt('{:s}/{:s}_{:s}.dat'.format(path, fileName,
-                                                   "".join(x for x in label_text if x.isalnum())),
-                       np.r_[saveData].T, delimiter='\t', header=header)
-
-    def fit_scans(self, scans, mod, pars, ylims=[], xlims=[], fig_size=[], xgrid=[],
-                  yerr='std', xerr='std', norm2one=False, binning=True,
-                  sequence_type='text', label_text='', title_text='', ytext='',
-                  xtext='', select='', fit_report=0, show_single=False,
-                  weights=False, fit_method='leastsq', offset_t0=False,
-                  plot_separate=False, grid_on=True, fmt='o'):
-        """Fit, plot, and return the data of scans.
-
-            This is just a wrapper for the fit_scan_sequence method
-        """
-        scan_sequence = [[scans, '']]
-        return self.fit_scan_sequence(scan_sequence, mod, pars, ylims, xlims, fig_size,
-                                      xgrid, yerr, xerr, norm2one, binning,
-                                      'none', label_text, title_text, ytext,
-                                      xtext, select, fit_report, show_single,
-                                      weights, fit_method, offset_t0, plot_separate,
-                                      grid_on, fmt=fmt)
-
-    def fit_scan_sequence(self, scan_sequence, mod, pars, ylims=[], xlims=[], fig_size=[],
-                          xgrid=[], yerr='std', xerr='std', norm2one=False,
-                          binning=True, sequence_type='', label_text='',
-                          title_text='', ytext='', xtext='', select='',
-                          fit_report=0, show_single=False, weights=False,
-                          fit_method='leastsq', offset_t0=False,
-                          plot_separate=False, grid_on=True,
-                          last_res_as_par=False, sequence_data=[], fmt='o'):
-        """Fit, plot, and return the data of a scan sequence.
-
-        Args:
-            scan_sequence (List[
-                List/Tuple[List[int],
-                int/str]])              : Sequence of scan lists and parameters.
-            mod (Model[lmfit])          : lmfit model for fitting the data.
-            pars (Parameters[lmfit])    : lmfit parameters for fitting the data.
-            ylims (Optional[ndarray])   : ylim for the plot.
-            xlims (Optional[ndarray])   : xlim for the plot.
-            fig_size (Optional[ndarray]) : Figure size of the figure.
-            xgrid (Optional[ndarray])   : Grid to bin the data to -
-                                          default in empty so use the
-                                          x-axis of the first scan.
-            yerr (Optional[ndarray])    : Type of the errors in y: [err, std, none]
-                                          default is 'std'.
-            xerr (Optional[ndarray])    : Type of the errors in x: [err, std, none]
-                                          default is 'std'.
-            norm2one (Optional[bool])   : Norm transient data to 1 for t < t0
-                                          default is False.
-            sequence_type (Optional[str]): Type of the sequence: [fluence, delay,
-                                          energy, theta] - default is fluence.
-            label_text (Optional[str])   : Label of the plot - default is none.
-            title_text (Optional[str])   : Title of the figure - default is none.
-            ytext (Optional[str])       : y-Label of the plot - defaults is none.
-            xtext (Optional[str])       : x-Label of the plot - defaults is none.
-            select (Optional[str])      : String to evaluate as select statement
-                                          for the fit region - default is none
-            fit_report (Optional[int])   : Set the fit reporting level:
-                                          [0: none, 1: basic, 2: full]
-                                          default 0.
-            show_single (Optional[bool]) : Plot each fit seperately - default False.
-            weights (Optional[bool])    : Use weights for fitting - default False.
-            fit_method (Optional[str])   : Method to use for fitting; refer to
-                                          lmfit - default is 'leastsq'.
-            offset_t0 (Optional[bool])   : Offset time scans by the fitted
-                                          t0 parameter - default False.
-            plot_separate (Optional[bool]):A single plot for each counter
-                                          default False.
-            grid_on (Optional[bool])     : Add grid to plot - default is True.
-            last_res_as_par (Optional[bool]): Use the last fit result as start
-                                           values for next fit - default is False.
-            sequence_data (Optional[ndarray]): actual exp. data are externally given.
-                                              default is empty
-            fmt (Optional[str])         : format string of the plot - defaults is -o.
-
-
-        Returns:
-            res (Dict[ndarray])        : Fit results.
-            parameters (ndarray)       : Parameters of the sequence.
-            sequence_data (OrderedDict) : Dictionary of the averaged scan data.equenceData
-
-        """
-
-        # get the last open figure number
-        main_fig_num = self.get_last_fig_number()
-
-        if not fig_size:
-            # use default figure size if none is given
-            fig_size = mpl.rcParams['figure.figsize']
-
-        # initialization of returns
-        res = {}  # initialize the results dict
-
-        for i, counter in enumerate(self.get_clist()):
-            # traverse all counters in the counter list to initialize the returns
-
-            # results for this counter is again a Dict
-            res[counter] = {}
-
-            if isinstance(pars, (list, tuple)):
-                # the fit paramters might individual for each counter
-                _pars = pars[i]
-            else:
-                _pars = pars
-
-            for pname, par in _pars.items():
-                # add a dict key for each fit parameter in the result dict
-                res[counter][pname] = []
-                res[counter][pname + 'Err'] = []
-
-            # add some more results
-            res[counter]['chisqr'] = []
-            res[counter]['redchi'] = []
-            res[counter]['CoM'] = []
-            res[counter]['int'] = []
-            res[counter]['fit'] = []
-
-        if len(sequence_data) > 0:
-            # get only the parameters
-            _, parameters, names, label_texts = self.plot_scan_sequence(
-                scan_sequence,
-                ylims=ylims,
-                xlims=xlims,
-                fig_size=fig_size,
-                xgrid=xgrid,
-                yerr=yerr,
-                xerr=xerr,
-                norm2one=norm2one,
-                binning=True,
-                sequence_type=sequence_type,
-                label_text=label_text,
-                title_text=title_text,
-                skip_plot=True)
+        if self.fit_result is None:
+            return
+        self.fit_result.print_report(full=full)
+
+    def _info(self):
+        info = super()._info()
+        fit = 'none' if self._fit_result is None else ', '.join(self._fit_result.model_names)
+        info.append(['fit', fit])
+        return info
+
+    @property
+    def fit_result(self):
+        """FitResult: fit results with the dimension ``counter`` and the
+        entries ``<parameter>``, ``<parameter>_err``, ``chisqr``, ``redchi``,
+        ``com``, ``sum``, ``integral``, and ``fit``, which holds the
+        ``lmfit.model.ModelResult``. None, if no fit was done."""
+        if self._fit_result is None:
+            self.log.warning('No fit result available.\n'
+                             'Call .fit() method in advance.')
+        return self._fit_result
+
+    @fit_result.setter
+    def fit_result(self, res):
+        self._fit_result = res
+
+    @property
+    def legacy_fit_result(self):
+        """dict: fit results in the legacy (< v2.0.0) format, i.e. a ``dict``
+        with the counters as keys and ``dict``s with the parameters, their
+        errors ``<parameter>Err``, ``chisqr``, ``redchi``, ``CoM``, ``int``, and
+        ``fit`` as values."""
+        return _legacy_fit_dict(self.fit_result)
+
+
+class Sequence(Result):
+    """Sequence
+
+    This :class:`~pyEvalData.result.Result` holds the evaluated data of a
+    sequence of scan lists and parameters for a given set of counters. The
+    data of all elements have the dimensions ``sequence`` and ``<xcol>_grid``,
+    as all elements share the same grid, and the mean x-values ``<xcol>`` are
+    a 2D coordinate. Without binning, the second dimension is ``point``. The coordinate
+    ``sequence`` holds the parameters, ``index`` enumerates the elements, and
+    ``label`` and ``name`` hold the labels and names of the elements. The
+    `Scans` of the elements are available as ``scans_list``.
+
+    The `Sequence` objects have no access to their parent `Evaluation`
+    objects and are solely meant as containers for storing, fitting, and
+    plotting evaluated data. The methods ``fit()`` and ``plot()`` return the
+    object itself, so they can be chained.
+
+    Args:
+        parameters (list[str|float]): list of parameters.
+        scans_list (list[Scans]): list of `Scans` objects.
+        label_format (str, optional): format string to generate labels from
+            parameters. Defaults to empty string.
+        label_texts (list[str], optional): explicit labels of the elements.
+            Defaults to None.
+
+    """
+
+    def __init__(self, parameters, scans_list, label_format='', label_texts=None):
+        self.log = logging.getLogger(__name__)
+        self.parameters = list(parameters)
+        self.scans_list = scans_list
+        self.label_format = label_format
+
+        if label_texts is not None:
+            self.label_texts = list(label_texts)
+        elif len(label_format) > 0:
+            try:
+                self.label_texts = [label_format.format(p) for p in self.parameters]
+            except (ValueError, TypeError, IndexError):
+                self.log.warning('Could not apply \'label_format\' to parameter!')
+                self.label_texts = [str(p) for p in self.parameters]
         else:
-            # get the sequence data and parameters
-            sequence_data, parameters, names, label_texts = self.plot_scan_sequence(
-                scan_sequence,
-                ylims=ylims,
-                xlims=xlims,
-                fig_size=fig_size,
-                xgrid=xgrid,
-                yerr=yerr,
-                xerr=xerr,
-                norm2one=norm2one,
-                binning=True,
-                sequence_type=sequence_type,
-                label_text=label_text,
-                title_text=title_text,
-                skip_plot=True)
+            self.label_texts = ['#{:02d}'.format(i+1) for i in range(len(self.parameters))]
 
-        # this is the number of different counters
-        num_sub_plots = len(self.get_clist())
+        super().__init__(dataset=self._combine())
 
-        # fitting and plotting the data
-        l_plot = 1  # counter for single plots
+    @property
+    def xcol(self):
+        """str: name of the x-axis."""
+        return self.scans_list[0].xcol
 
-        for i, parameter in enumerate(parameters):
-            # traverse all parameters of the sequence
-            lt = label_texts[i]
-            name = names[i]
+    @property
+    def clist(self):
+        """list[str]: evaluated counters."""
+        return self.scans_list[0].clist
 
-            x2plot = sequence_data[self.xcol][i]
-            xerr2plot = sequence_data[self.xcol + 'Err'][i]
+    @property
+    def names(self):
+        """list[str]: names of the elements."""
+        return [scans.name for scans in self.scans_list]
 
-            if fit_report > 0:
-                # plot for basics and full fit reporting
-                print('')
-                print('='*10 + ' Parameter: ' + lt + ' ' + '='*15)
+    def _sequence_coords(self):
+        return {'sequence': ('sequence', self.parameters),
+                'index': ('sequence', np.arange(len(self.parameters))),
+                'label': ('sequence', self.label_texts),
+                'name': ('sequence', self.names)}
 
-            j = 0  # counter for counters ;)
-            k = 1  # counter for subplots
-            for counter in sequence_data:
-                # traverse all counters in the sequence
+    def _combine(self):
+        """Combine the data of all elements along the dimension ``sequence``.
 
-                # plot only y counters - next is the coresp. error
-                if j >= 2 and j % 2 == 0:
+        The elements are aligned by their grid points, missing bins are padded
+        with ``NaN``. If the grids are not unique, e.g. without binning, the
+        elements are aligned by their index along the dimension ``point``.
+        """
+        datasets = [scans._ds for scans in self.scans_list]
+        grid = self.scans_list[0].grid
+        if not all(ds.indexes[grid].is_unique for ds in datasets):
+            datasets = [ds.swap_dims({grid: 'point'})
+                        .assign_coords(point=np.arange(ds.sizes[grid])) for ds in datasets]
+        ds = xr.concat(datasets, dim='sequence', join='outer', coords='different',
+                       compat='equals', combine_attrs='drop_conflicts')
+        ds.attrs.pop('scan_list', None)
+        ds.attrs['title'] = 'sequence: ' + ', '.join(str(label) for label in self.label_texts)
+        return ds.assign_coords(self._sequence_coords())
 
-                    # add the counter name to the label for not seperate plots
-                    if sequence_type == 'none':
-                        _lt = counter
-                    else:
-                        if plot_separate or num_sub_plots == 1:
-                            _lt = lt
-                        else:
-                            _lt = lt + ' | ' + counter
+    @property
+    def legacy_data(self):
+        """OrderedDict: data in the legacy (< v2.0.0) format, i.e. the keys
+        ``<xcol>``, ``<xcol>Err``, ``<counter>``, ``<counter>Err`` with lists
+        of arrays for each element."""
+        data = collections.OrderedDict()
+        data[self.xcol] = [scans.x2plot for scans in self.scans_list]
+        data[self.xcol + 'Err'] = [scans.xerr2plot for scans in self.scans_list]
+        for counter in self.clist:
+            data[counter] = [scans.y2plot[counter] for scans in self.scans_list]
+            data[counter + 'Err'] = [scans.yerr2plot[counter] for scans in self.scans_list]
+        return data
 
-                    # get the fit models and fit parameters if they are lists/tupels
-                    if isinstance(mod, (list, tuple)):
-                        _mod = mod[k-1]
-                    else:
-                        _mod = mod
+    def fit(self, mod, pars, select='', report=0, weights=False, fit_method='leastsq',
+            nan_policy='propagate', last_res_as_par=False):
+        """fit
 
-                    if last_res_as_par and i > 0:
-                        # use last results as start values for pars
-                        _pars = pars
-                        for pname, par in pars.items():
-                            _pars[pname].value = res[counter][pname][i-1]
-                    else:
-                        if isinstance(pars, (list, tuple)):
-                            _pars = pars[k-1]
-                        else:
-                            _pars = pars
+        Fit all counters of all elements of the sequence using `lmfit` models
+        and parameters. Sets the `fit_result` attribute.
 
-                    # get the actual y-data and -errors for plotting and fitting
-                    y2plot = sequence_data[counter][i]
-                    yerr2plot = sequence_data[counter + 'Err'][i]
-
-                    # evaluate the select statement
-                    if select == '':
-                        # select all
-                        sel = np.ones_like(y2plot, dtype=bool)
-                    else:
-                        sel = eval(select)
-
-                    # execute the select statement
-                    y2plot = y2plot[sel]
-                    x2plot = x2plot[sel]
-                    yerr2plot = yerr2plot[sel]
-                    xerr2plot = xerr2plot[sel]
-
-                    # remove nans
-                    y2plot = y2plot[~np.isnan(y2plot)]
-                    x2plot = x2plot[~np.isnan(y2plot)]
-                    yerr2plot = yerr2plot[~np.isnan(y2plot)]
-                    xerr2plot = xerr2plot[~np.isnan(y2plot)]
-
-                    # do the fitting with or without weighting the data
-                    if weights:
-                        out = _mod.fit(y2plot, _pars, x=x2plot,
-                                       weights=1/yerr2plot, method=fit_method,
-                                       nan_policy='propagate')
-                    else:
-                        out = _mod.fit(y2plot, _pars, x=x2plot,
-                                       method=fit_method, nan_policy='propagate')
-
-                    if fit_report > 0:
-                        # for basic and full fit reporting
-                        print('')
-                        print('-'*10 + ' ' + counter + ': ' + '-'*15)
-                        for key in out.best_values:
-                            print('{:>12}:  {:>10.4e} '.format(
-                                key, out.best_values[key]))
-
-                    # set the x-offset for delay scans - offset parameter in
-                    # the fit must be called 't0'
-                    if offset_t0:
-                        offsetX = out.best_values['t0']
-                    else:
-                        offsetX = 0
-
-                    plt.figure(main_fig_num)  # select the main figure
-
-                    if plot_separate:
-                        # use subplot for separate plotting
-                        plt.subplot((num_sub_plots+num_sub_plots % 2)/2, 2, k)
-
-                    # plot the fit and the data as errorbars
-                    x2plotFit = np.linspace(
-                        np.min(x2plot), np.max(x2plot), 10000)
-                    plot = plt.plot(x2plotFit-offsetX,
-                                    out.eval(x=x2plotFit), '-', lw=2, alpha=1)
-                    plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                 yerr=yerr2plot, label=_lt, alpha=0.25, color=plot[0].get_color())
-
-                    if len(parameters) > 5:
-                        # move the legend outside the plot for more than
-                        # 5 sequence parameters
-                        plt.legend(bbox_to_anchor=(0., 1.08, 1, .102), frameon=True,
-                                   loc=3, numpoints=1, ncol=3, mode="expand",
-                                   borderaxespad=0.)
-                    else:
-                        plt.legend(frameon=True, loc=0, numpoints=1)
-
-                    # set the axis limits, title, labels and gird
-                    if xlims:
-                        plt.xlim(xlims)
-                    if ylims:
-                        plt.ylim(ylims)
-                    if len(title_text) > 0:
-                        if isinstance(title_text, (list, tuple)):
-                            plt.title(title_text[k-1])
-                        else:
-                            plt.title(title_text)
-                    else:
-                        plt.title(name)
-
-                    if len(xtext) > 0:
-                        plt.xlabel(xtext)
-
-                    if len(ytext) > 0:
-                        if isinstance(ytext, (list, tuple)):
-                            plt.ylabel(ytext[k-1])
-                        else:
-                            plt.ylabel(ytext)
-
-                    if grid_on:
-                        plt.grid(True)
-
-                    # show the single fits and residuals
-                    if show_single:
-                        plt.figure(main_fig_num+l_plot, figsize=fig_size)
-                        gs = mpl.gridspec.GridSpec(
-                            2, 1, height_ratios=[1, 3], hspace=0.1)
-                        ax1 = plt.subplot(gs[0])
-                        markerline, stemlines, baseline = plt.stem(
-                            x2plot-offsetX, out.residual, markerfmt=' ',
-                            use_line_collection=True)
-                        plt.setp(stemlines, 'color',
-                                 plot[0].get_color(), 'linewidth', 2, alpha=0.5)
-                        plt.setp(baseline, 'color', 'k', 'linewidth', 0)
-
-                        ax1.xaxis.tick_top()
-                        ax1.yaxis.set_major_locator(plt.MaxNLocator(3))
-                        plt.ylabel('Residuals')
-                        if xlims:
-                            plt.xlim(xlims)
-                        if ylims:
-                            plt.ylim(ylims)
-
-                        if len(xtext) > 0:
-                            plt.xlabel(xtext)
-
-                        if grid_on:
-                            plt.grid(True)
-
-                        if len(title_text) > 0:
-                            if isinstance(title_text, (list, tuple)):
-                                plt.title(title_text[k-1])
-                            else:
-                                plt.title(title_text)
-                        else:
-                            plt.title(name)
-                        ax2 = plt.subplot(gs[1])
-                        x2plotFit = np.linspace(
-                            np.min(x2plot), np.max(x2plot), 1000)
-                        ax2.plot(x2plotFit-offsetX, out.eval(x=x2plotFit),
-                                 '-', lw=2, alpha=1, color=plot[0].get_color())
-                        ax2.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=xerr2plot,
-                                     yerr=yerr2plot, label=_lt, alpha=0.25,
-                                     color=plot[0].get_color())
-                        plt.legend(frameon=True, loc=0, numpoints=1)
-
-                        if xlims:
-                            plt.xlim(xlims)
-                        if ylims:
-                            plt.ylim(ylims)
-
-                        if len(xtext) > 0:
-                            plt.xlabel(xtext)
-
-                        if len(ytext) > 0:
-                            if isinstance(ytext, (list, tuple)):
-                                plt.ylabel(ytext[k-1])
-                            else:
-                                plt.ylabel(ytext)
-
-                        if grid_on:
-                            plt.grid(True)
-
-                        l_plot += 1
-                    if fit_report > 1:
-                        # for full fit reporting
-                        print('_'*40)
-                        print(out.fit_report())
-
-                    # add the fit results to the returns
-                    for pname, par in _pars.items():
-                        res[counter][pname] = np.append(
-                            res[counter][pname], out.best_values[pname])
-                        res[counter][pname + 'Err'] = np.append(
-                            res[counter][pname + 'Err'], out.params[pname].stderr)
-
-                    res[counter]['chisqr'] = np.append(
-                        res[counter]['chisqr'], out.chisqr)
-                    res[counter]['redchi'] = np.append(
-                        res[counter]['redchi'], out.redchi)
-                    res[counter]['CoM'] = np.append(
-                        res[counter]['CoM'], sum(y2plot*x2plot)/sum(y2plot))
-                    res[counter]['int'] = np.append(
-                        res[counter]['int'], sum(y2plot))
-                    res[counter]['fit'] = np.append(res[counter]['fit'], out)
-
-                    k += 1
-
-                j += 1
-
-        plt.figure(main_fig_num)  # set as active figure
-
-        return res, parameters, sequence_data
-
-# move to the end for plotting
-
-    def get_last_fig_number(self):
-        """get_last_fig_number
-
-        Return the last figure number of all opened figures for plotting
-        data in the same figure during for-loops.
+        Args:
+            mod (lmfit.Model|dict|list): fit model. A ``dict`` provides the
+                models by counter name, a ``list`` one model (or ``dict``) per
+                element of the sequence.
+            pars (lmfit.Parameters|dict|list): fit parameters, same as ``mod``,
+                e.g. a ``list`` with different start values for each element.
+                The parameters are not altered.
+            select (str|ndarray, optional): boolean array or evaluatable string
+                to select the x-range, see ``Scans.fit()``. Defaults to ''.
+            report (uint, optional): Default is 0 - print no report.
+                1 - print fit results. 2 - print fit results and correlations.
+            weights (bool, optional): enable weighting by inverse of errors.
+                Defaults to False.
+            fit_method (str, optional): lmfit's fit method. Defaults to 'leastsq'.
+            nan_policy (str, optional): lmfit's NaN policy. Defaults to 'propagate'.
+            last_res_as_par (bool, optional): use the results of the last
+                element as start values for the next one. Bounds as well as
+                fixed and constrained parameters are still taken from ``pars``.
+                Defaults to False.
 
         Returns:
-            fig_number (int): last figure number of all opened figures.
+            Sequence: current object.
 
         """
-        try:
-            # get the number of all opened figures
-            fig_number = mpl._pylab_helpers.Gcf.get_active().num
-        except Exception:
-            # there are no figures open
-            fig_number = 1
+        n = len(self.scans_list)
+        start_values = None
+        for i, scans in enumerate(self.scans_list):
+            scans.fit(_select_element(mod, i, n), _select_element(pars, i, n), select=select,
+                      report=0, weights=weights, fit_method=fit_method, nan_policy=nan_policy,
+                      start_values=start_values)
+            if last_res_as_par:
+                res = scans.fit_result._ds
+                start_values = {
+                    counter: {pname: float(res[pname].sel(counter=counter))
+                              for pname in res['fit'].sel(counter=counter).item().params}
+                    for counter in self.clist}
 
-        return fig_number
+        if report == 1:
+            self.print_fit_report(full=False)
+        elif report == 2:
+            self.print_fit_report(full=True)
 
-    def get_next_fig_number(self):
-        """get_next_fig_number
+        return self
 
-        Return the number of the next available figure.
+    @property
+    def fit_result(self):
+        """FitResult: fit results of all elements along the dimensions
+        ``sequence`` and ``counter``, see ``Scans.fit_result``. None, if not
+        all elements were fitted."""
+        results = [scans._fit_result for scans in self.scans_list]
+        if any(res is None for res in results):
+            self.log.warning('No fit result available.\n'
+                             'Call .fit() method in advance.')
+            return None
+        ds = xr.concat([res._ds for res in results], dim='sequence', join='outer',
+                       combine_attrs='drop')
+        return FitResult('fit result: ' + self.title,
+                         dataset=ds.assign_coords(self._sequence_coords()))
+
+    @property
+    def fit_results(self):
+        """FitResult: alias of ``fit_result``."""
+        return self.fit_result
+
+    @property
+    def legacy_fit_results(self):
+        """dict: fit results in the legacy (< v2.0.0) format with arrays for
+        each element of the sequence."""
+        return _legacy_fit_dict(self.fit_result)
+
+    def plot(self, fmt=None, plot_separate=False, show_single=False, offset_t0=False, **kwargs):
+        """plot
+
+        Plot all elements of the sequence, including the fits, if available.
+
+        Args:
+            fmt (str, optional): format string of the plot. Defaults to '-o'
+                and 'o' if a fit result is available.
+            plot_separate (bool, optional): use separate subplots for different
+                counters. Defaults to False.
+            show_single (bool, optional): show a single figure for each element.
+                Defaults to False.
+            offset_t0 (bool, optional): offset plot by t0 parameter of the fit
+                results. Defaults to False.
+            **kwargs: passed to ``matplotlib.pyplot.errorbar``.
 
         Returns:
-            next_fig_number (int): next figure number of all opened figures.
+            Sequence: current object.
 
         """
-        return self.get_last_fig_number() + 1
+        for label, scans in zip(self.label_texts, self.scans_list):
+            if show_single:
+                plt.figure()
+
+            scans.plot(label_text=str(label), fmt=fmt, plot_separate=plot_separate,
+                       offset_t0=offset_t0, **kwargs)
+
+            if show_single:
+                plt.legend(frameon=True, loc=0, numpoints=1)
+                plt.show()
+
+        return self
+
+    def print_fit_report(self, full=False):
+        """print_fit_report
+
+        Print the fit results of all elements as table.
+
+        Args:
+            full (bool, optional): print also the full ``lmfit`` reports
+                including correlations. Defaults to False.
+
+        """
+        res = self.fit_result
+        if res is None:
+            return
+        res.print_report(full=full)
+
+    def _info(self):
+        info = super()._info()
+        info.append(['elements', str(len(self.scans_list))])
+        info.append(['labels', short_repr(self.label_texts)])
+        if any(scans._fit_result is None for scans in self.scans_list):
+            fit = 'none'
+        else:
+            names = []
+            for scans in self.scans_list:
+                names.extend(n for n in scans._fit_result.model_names if n not in names)
+            fit = ', '.join(names)
+        info.append(['fit', fit])
+        return info
+
+
+def _fit_results_to_dataset(counters, results):
+    """Combine the fit results of the counters into a ``xarray.Dataset``."""
+    keys = []
+    for res in results:
+        keys.extend(key for key in res if key not in keys)
+    data_vars = {}
+    for key in keys:
+        if key == 'fit':
+            values = np.empty(len(results), dtype=object)
+            values[:] = [res.get('fit') for res in results]
+        else:
+            values = np.array([res.get(key, np.nan) for res in results], dtype=float)
+        data_vars[key] = ('counter', values)
+    return xr.Dataset(data_vars, coords={'counter': list(counters)})
+
+
+def _legacy_fit_dict(res):
+    """Convert a fit result to the legacy (< v2.0.0) fit result dict."""
+    if res is None:
+        return None
+    pnames = res.param_names
+    res = res._ds
+    legacy = {}
+    for counter in res['counter'].values:
+        r = res.sel(counter=counter)
+        legacy[counter] = {}
+        for pname in pnames:
+            legacy[counter][pname] = r[pname].values
+            legacy[counter][pname + 'Err'] = r[pname + '_err'].values
+        legacy[counter]['chisqr'] = r['chisqr'].values
+        legacy[counter]['redchi'] = r['redchi'].values
+        legacy[counter]['CoM'] = r['com'].values
+        legacy[counter]['int'] = r['sum'].values
+        legacy[counter]['fit'] = r['fit'].values
+    return legacy
