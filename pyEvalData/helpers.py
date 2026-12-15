@@ -269,7 +269,7 @@ def col_string_to_eval_string(col_string, math_keys, ignore_keys, array_name='so
 
     # search for alphanumeric counter names in col_string
     iterator = re.finditer(
-        '([0-9]*[a-zA-Z\_]+[0-9]*[a-zA-Z]*)*', col_string)
+        r'([0-9]*[a-zA-Z\_]+[0-9]*[a-zA-Z]*)*', col_string)
     # these are keys which should not be replaced but evaluated
     keys = list(math_keys).copy()
 

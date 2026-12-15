@@ -952,7 +952,8 @@ class Scans():
                 plot = plt.plot(self.x2plot-offsetX, self.y2plot[counter], fmt, label=lt, **kwargs)
             else:
                 plot = plt.errorbar(self.x2plot-offsetX, self.y2plot[counter], fmt=fmt, label=lt,
-                                    xerr=self.xerr2plot, yerr=self.yerr2plot[counter], **kwargs)
+                                    xerr=_abs_err(self.xerr2plot),
+                                    yerr=_abs_err(self.yerr2plot[counter]), **kwargs)
 
             if len(self.fit_result) > 0:
                 # fit result is available
