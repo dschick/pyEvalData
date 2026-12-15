@@ -38,7 +38,6 @@ __all__ = ['Evaluation']
 __docformat__ = 'restructuredtext'
 
 
-
 def _abs_err(err):
     """Absolute error bar sizes for matplotlib (>= 3.7 rejects negative errors).
 
@@ -1188,7 +1187,8 @@ class Evaluation(object):
                     plot = plt.plot(x2plotFit-offsetX,
                                     out.eval(x=x2plotFit), '-', lw=2, alpha=1)
                     plt.errorbar(x2plot-offsetX, y2plot, fmt=fmt, xerr=_abs_err(xerr2plot),
-                                 yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25, color=plot[0].get_color())
+                                 yerr=_abs_err(yerr2plot), label=_lt, alpha=0.25,
+                                 color=plot[0].get_color())
 
                     if len(parameters) > 5:
                         # move the legend outside the plot for more than
