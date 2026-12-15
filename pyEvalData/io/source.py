@@ -22,15 +22,14 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
-from .. import config
 import logging
-
-from .scan import Scan
-
 import os.path as path
-import numpy as np
-from numpy.core.records import fromarrays
+
 import nexusformat.nexus as nxs
+import xarray as xr
+
+from .. import config
+from .scan import Scan
 
 __all__ = ['Source']
 
@@ -325,69 +324,29 @@ class Source(object):
 
         return scans
 
-    def add_init_mopo_to_data(self, data, init_mopo):
-        """add_init_mopo_to_data
-
-        Add the initial motor positions as constant data columns, if a motor
-        is not already part of the scan data.
-
-        The PAL/NeXus readers return a 0-d record whose fields are full arrays,
-        so the motor positions are added as constant arrays of the same length.
-
-        Args:
-            data (np.recarray): scan data.
-            init_mopo (dict): initial motor positions.
-
-        Returns:
-            data (np.recarray): scan data with additional columns.
-
-        """
-        if data is None or not init_mopo:
-            return data
-        mopo_names = [x for x in init_mopo.keys() if x not in data.dtype.names]
-        if len(mopo_names) == 0:
-            return data
-        if data.ndim == 0:
-            n = np.shape(data[data.dtype.names[0]])[0]
-            new_descr = [(name, 'f4', (n,)) for name in mopo_names]
-        else:
-            new_descr = [(name, 'f4') for name in mopo_names]
-        new_arr = np.rec.array(np.empty(data.shape, dtype=data.dtype.descr + new_descr))
-        for name in data.dtype.names:
-            new_arr[name] = data[name]
-        for name in mopo_names:
-            new_arr[name] = np.asarray(init_mopo[name], dtype='f4')
-        return new_arr
-
     def get_scan_data(self, scan_number):
         """get_scan_data
 
         Returns data and meta information from a scan object from the `scan_dict`
         determined by the scan_number.
 
+        The data is returned as ``xarray.Dataset`` with the meta information as
+        attributes and the initial motor positions as scalar coordinates, if
+        a motor is not already part of the scan data.
+
         Args:
             scan_number (uint): number of the scan.
 
         Returns:
-            data (numpy.recarray[float]): scan data.
-            meta (dict()): scan meta information.
+            (tuple):
+            - *data (xarray.Dataset)* - scan data.
+            - *meta (dict)* - scan meta information.
 
         """
         self.log.debug('get_scan_data')
 
         scan = self.get_scan(scan_number)
-        if scan.data is not None:
-            data = scan.data.copy()
-        else:
-            data = None
-        meta = scan.meta.copy()
-        if self.read_and_forget:
-            scan.clear_data()
-
-        # add init_mopo to data
-        data = self.add_init_mopo_to_data(data, meta['init_mopo'])
-
-        return data, meta
+        return self._pop_scan_data(scan)
 
     def get_scan_list_data(self, scan_number_list):
         """get_scan_list_data
@@ -399,8 +358,9 @@ class Source(object):
             scan_number_list (list(uint)): list of numbers of the scan.
 
         Returns:
-            data (list(numpy.recarray[float])): list of scan data.
-            meta (list(dict())): list scan meta information.
+            (tuple):
+            - *data (list(xarray.Dataset))* - list of scan data.
+            - *meta (list(dict))* - list scan meta information.
 
         """
         self.log.debug('get_scan_list_data')
@@ -408,19 +368,61 @@ class Source(object):
         data_list = []
         meta_list = []
         for scan in self.get_scan_list(scan_number_list):
-            if scan.data is None:
-                # e.g. same scan requested twice and cleared by read_and_forget
-                self.read_scan_data(scan)
-            data = scan.data.copy() if scan.data is not None else None
-            meta = scan.meta.copy()
-            # add init_mopo to data
-            data = self.add_init_mopo_to_data(data, meta['init_mopo'])
-
+            data, meta = self._pop_scan_data(scan)
             data_list.append(data)
             meta_list.append(meta)
-            if self.read_and_forget:
-                scan.clear_data()
         return data_list, meta_list
+
+    def get_scan_list_dataset(self, scan_number_list, dim='scan'):
+        """get_scan_list_dataset
+
+        Returns the data for a list of scans as a single ``xarray.Dataset``
+        which is concatenated along the new dimension ``dim`` with the scan
+        numbers as coordinate. Scans with different numbers of points are
+        padded with ``NaN``. Initial motor positions and meta information
+        which differ between the scans become coordinates along ``dim``.
+
+        Args:
+            scan_number_list (list(uint)): list of numbers of the scan.
+            dim (str, optional): name of the new dimension. Defaults to 'scan'.
+
+        Returns:
+            data (xarray.Dataset): data of all scans.
+
+        """
+        data_list, meta_list = self.get_scan_list_data(scan_number_list)
+        numbers = [int(meta['number']) for meta in meta_list]
+        ds = xr.concat(data_list, dim=xr.DataArray(numbers, dims=dim, name=dim),
+                       join='outer', coords='different', compat='equals',
+                       combine_attrs='drop')
+        for key in ['cmd', 'date', 'time', 'int_time']:
+            ds = ds.assign_coords({key: (dim, [meta[key] for meta in meta_list])})
+        ds.attrs['source'] = self.name
+        return ds
+
+    def _pop_scan_data(self, scan):
+        """_pop_scan_data
+
+        Returns a copy of the data and meta information of a scan and clears
+        the data of the scan for `read_and_forget`.
+
+        Args:
+            scan (Scan): scan object.
+
+        Returns:
+            (tuple):
+            - *data (xarray.Dataset)* - scan data.
+            - *meta (dict)* - scan meta information.
+
+        """
+        if scan.data is None:
+            # e.g. same scan requested twice and cleared by read_and_forget
+            self.read_scan_data(scan)
+        data = scan.get_dataset()
+        meta = scan.meta.copy()
+        if self.read_and_forget:
+            scan.clear_data()
+        return data, meta
 
     def read_scan_data(self, scan):
         """read_scan_data
@@ -480,13 +482,11 @@ class Source(object):
             self.log.exception('Entry #{:d} not present in NeXus file!'.format(scan.number))
             return
         # iterate through data fields
-        data_list = []
-        dtype_list = []
+        data = {}
         for field in entry.data:
-            data_list.append(entry.data[field])
-            dtype_list.append((field, entry.data[field].dtype, entry.data[field].shape))
-        if len(data_list) > 0:
-            scan.data = fromarrays(data_list, dtype=dtype_list)
+            data[field] = entry.data[field].nxdata
+        if len(data) > 0:
+            scan.data = data
         else:
             scan.data = None
 
@@ -569,8 +569,8 @@ class Source(object):
             # check if there is any data present at all
             if scan.data is not None:
                 # iterate data
-                for col in scan.data.dtype.names:
-                    entry.data[col] = nxs.NXfield(scan.data[col])
+                for col, var in scan.data.data_vars.items():
+                    entry.data[col] = nxs.NXfield(var.values)
                 # clear data of the scan if it was not present before
                 # or read and forget
                 if clear_data or self.read_and_forget:

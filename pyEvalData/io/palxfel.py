@@ -23,7 +23,6 @@
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-from numpy.core.records import fromarrays
 import os
 import h5py
 
@@ -182,8 +181,7 @@ class PalH5(Source):
         with h5py.File(h5_file, 'r') as h5:
             entry = h5['R{0:04d}'.format(scan.number)]
             # iterate through data fields
-            data_list = []
-            dtype_list = []
+            data = {}
             for key in entry['scan_dat'].keys():
                 # check for external h5 links
                 obj = entry['scan_dat'].get(key, getlink=True)
@@ -191,14 +189,11 @@ class PalH5(Source):
                     self.log.debug(f'Key \'{key}\' links to an external h5 file '
                                    f'\'{obj.filename}\'')
                     if not self.follow_links:
-                        # following external links is not enables
+                        # following external links is not enabled
                         continue
 
-                data_list.append(entry['scan_dat'][key])
-                dtype_list.append((key,
-                                   entry['scan_dat'][key].dtype,
-                                   entry['scan_dat'][key].shape))
-            if len(data_list) > 0:
-                scan.data = fromarrays(data_list, dtype=dtype_list)
+                data[key] = entry['scan_dat'][key][()]
+            if len(data) > 0:
+                scan.data = data
             else:
                 scan.data = None

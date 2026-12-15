@@ -22,21 +22,27 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
-from .. import config
 import logging
+
+import numpy as np
+import xarray as xr
+
+from .. import config
+from ..helpers import data_to_dataset
 
 __all__ = ['Scan']
 
 __docformat__ = 'restructuredtext'
 
-import numpy as np
-from numpy.core.records import fromarrays
 
-
-class Scan(object):
+class Scan:
     """Scan
 
     Representation of a scan which holds the relevant data and meta information.
+
+    The data is stored as ``xarray.Dataset`` with the dimension ``point`` for
+    the points of the scan. Raw data given as structured ``numpy`` array or
+    ``dict`` of arrays is converted automatically.
 
     Args:
         number (uint): number of the scan.
@@ -54,7 +60,7 @@ class Scan(object):
         log (logging.logger): logger instance from logging.
         number (uint): number of the scan.
         meta (dict): meta data dictionary.
-        data (ndarray[float]): data recarray.
+        data (xarray.Dataset): scan data.
 
     """
 
@@ -63,13 +69,7 @@ class Scan(object):
         self.log.setLevel(config.LOG_LEVEL)
         self.log.debug('Creating scan #{:d}'.format(number))
         self.number = np.uint64(number)
-        # initialize empty data array and circumvent
-        # check for recarray here
         self._data = None
-        self.scalar_data_names = []
-        self.oned_data_names = []
-        self.twod_data_names = []
-        self.index_data()
         self.meta = {}
         self.meta['number'] = self.number
         self.meta['cmd'] = kwargs.get('cmd', '')
@@ -89,82 +89,112 @@ class Scan(object):
             attr (ndarray[float]|float|str): data/meta values.
 
         """
-        # check data recarray
-        try:
-            return self.data[attr]
-        except (ValueError, IndexError, TypeError):
-            pass
+        if attr.startswith('__') or attr in ('_data', 'meta'):
+            raise AttributeError(attr)
+        # check data
+        data = self.__dict__.get('_data')
+        if data is not None and attr in data.variables:
+            return data[attr].values
 
+        meta = self.__dict__.get('meta', {})
         # check meta dict
-        try:
-            return self.meta[attr]
-        except KeyError:
-            pass
-
+        if attr in meta:
+            return meta[attr]
         # check meta init_mopo dict
-        try:
-            return self.meta['init_mopo'][attr]
-        except KeyError:
-            raise AttributeError('\'{:s}\' has no attribute \'{:s}\''.format(__name__, attr))
+        if attr in meta.get('init_mopo', {}):
+            return meta['init_mopo'][attr]
+        raise AttributeError('\'{:s}\' has no attribute \'{:s}\''.format(__name__, attr))
 
-    def index_data(self):
-        """index_data
+    def _data_names(self, ndim):
+        if self._data is None:
+            return []
+        return [name for name, var in self._data.data_vars.items()
+                if 'point' in var.dims and var.ndim == ndim]
 
-        Check the dimensions of the data recarray elements and
-        remember the names for scaler, 1d, and 2d data columns.
+    @property
+    def scalar_data_names(self):
+        """list[str]: names of the scalar counters, i.e. one value per point."""
+        return self._data_names(1)
 
-        """
-        if self.data is not None:
-            for descr in self.data.dtype.descr:
-                try:
-                    if len(descr[2]) == 1:
-                        self.oned_data_names.append(descr[0])
-                    elif len(descr[2]) == 2:
-                        self.twod_data_names.append(descr[0])
-                except Exception:
-                    self.scalar_data_names.append(descr[0])
+    @property
+    def oned_data_names(self):
+        """list[str]: names of the 1d counters, e.g. spectra, per point."""
+        return self._data_names(2)
+
+    @property
+    def twod_data_names(self):
+        """list[str]: names of the 2d counters, e.g. images, per point."""
+        return self._data_names(3)
 
     def get_scalar_data(self):
         """get_scalar_data
 
-        Returns only scalar data from the data recarray.
+        Returns only scalar data from the data.
 
         Returns:
-            data (ndarray[float]): scalar data.
+            data (xarray.Dataset): scalar data.
 
         """
-        if self.scalar_data_names == []:
+        if len(self.scalar_data_names) == 0:
             return None
-        else:
-            return self.data[self.scalar_data_names]
+        return self.data[self.scalar_data_names]
 
     def get_oned_data(self):
         """get_oned_data
 
-        Returns only 1d data from the data recarray.
+        Returns only 1d data from the data.
 
         Returns:
-            data (ndarray[float]): 1d data.
+            data (xarray.Dataset): 1d data.
 
         """
-        if self.oned_data_names == []:
+        if len(self.oned_data_names) == 0:
             return None
-        else:
-            return self.data[self.oned_data_names]
+        return self.data[self.oned_data_names]
 
     def get_twod_data(self):
         """get_twod_data
 
-        Returns only 2d data from the data recarray.
+        Returns only 2d data from the data.
 
         Returns:
-            data (ndarray[float]): 2d data.
+            data (xarray.Dataset): 2d data.
 
         """
-        if self.twod_data_names == []:
+        if len(self.twod_data_names) == 0:
             return None
-        else:
-            return self.data[self.twod_data_names]
+        return self.data[self.twod_data_names]
+
+    def get_dataset(self, add_init_mopo=True):
+        """get_dataset
+
+        Returns a copy of the scan data including the meta information
+        as attributes and, optionally, the initial motor positions as scalar
+        coordinates, if a motor is not already part of the data.
+
+        Args:
+            add_init_mopo (bool, optional): add initial motor positions as
+                coordinates. Defaults to True.
+
+        Returns:
+            data (xarray.Dataset): scan data.
+
+        """
+        if self._data is None:
+            return None
+        ds = self._data.copy()
+        for key, value in self.meta.items():
+            if key == 'init_mopo':
+                continue
+            if isinstance(value, (list, tuple)):
+                # e.g. the header lines
+                value = '\n'.join(str(v) for v in value)
+            ds.attrs[key] = value
+        if add_init_mopo:
+            coords = {name: value for name, value in self.meta['init_mopo'].items()
+                      if name not in ds.variables and name not in ds.dims}
+            ds = ds.assign_coords(coords)
+        return ds
 
     def clear_data(self):
         """clear_data
@@ -177,28 +207,15 @@ class Scan(object):
 
     @property
     def data(self):
-        if (self._data is not None) and ('Pt_No' not in self._data.dtype.names):
-            # iterate through data fields
-            data_list = []
-            dtype_list = []
-            for field in self._data.dtype.names:
-                data_list.append(self._data[field])
-                dtype_list.append((field, self._data[field].dtype, self._data[field].shape))
-
-            data_list.append(np.arange(self._data[field].shape[0])+1)
-            dtype_list.append(('Pt_No', int, self._data[field].shape))
-
-            if len(data_list) > 0:
-                self._data = fromarrays(data_list, dtype=dtype_list)
-
+        """xarray.Dataset: scan data."""
         return self._data
 
     @data.setter
     def data(self, data):
-        if isinstance(data, np.recarray):
-            self._data = data
-        elif data is None:
+        if data is None:
             self.log.info('Scan #{:d} contains no data!'.format(self.number))
             self._data = None
+        elif isinstance(data, (xr.Dataset, np.ndarray, dict)):
+            self._data = data_to_dataset(data)
         else:
-            raise TypeError('Data must be a numpy.recarray!')
+            raise TypeError('Data must be a xarray.Dataset, numpy.recarray, or dict!')

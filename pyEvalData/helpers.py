@@ -22,12 +22,16 @@
 # OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 # OR OTHER DEALINGS IN THE SOFTWARE.
 
-import numpy as np
-from scipy.stats import binned_statistic
 import re
+from collections import Counter
+
+import numpy as np
+import xarray as xr
+from scipy.stats import binned_statistic
+from uncertainties import unumpy
 
 __all__ = ['edges4grid', 'bin_data', 'traverse_counters', 'resolve_counter_name',
-           'col_string_to_eval_string']
+           'col_string_to_eval_string', 'eval_expression', 'data_to_dataset']
 
 __docformat__ = 'restructuredtext'
 
@@ -293,3 +297,143 @@ def col_string_to_eval_string(col_string, math_keys, ignore_keys, array_name='so
         if mk not in ignore_keys:
             (col_string, _) = re.subn(r'\b' + mk + r'\b', 'np.' + mk, col_string)
     return col_string
+
+
+class _UncertaintiesNumpy:
+    """Namespace of numpy functions which prefers the functions of
+    ``uncertainties.unumpy`` for arrays with uncertainties, e.g. ``sqrt`` or
+    ``exp``, as numpy's ufuncs do not support them. ``abs``, ``sign``, ``max``,
+    and ``min`` are based on the nominal values, as comparisons of values with
+    uncertainties are deprecated by ``uncertainties``."""
+
+    @staticmethod
+    def sign(x):
+        return np.sign(unumpy.nominal_values(x))
+
+    @staticmethod
+    def abs(x):
+        return x * np.sign(unumpy.nominal_values(x))
+
+    @staticmethod
+    def max(x, axis=None):
+        x = np.asarray(x)
+        idx = np.nanargmax(unumpy.nominal_values(x), axis=axis)
+        return x.flat[idx] if axis is None else np.take_along_axis(
+            x, np.expand_dims(idx, axis), axis).squeeze(axis)
+
+    @staticmethod
+    def min(x, axis=None):
+        x = np.asarray(x)
+        idx = np.nanargmin(unumpy.nominal_values(x), axis=axis)
+        return x.flat[idx] if axis is None else np.take_along_axis(
+            x, np.expand_dims(idx, axis), axis).squeeze(axis)
+
+    def __getattr__(self, name):
+        try:
+            return getattr(unumpy, name)
+        except AttributeError:
+            return getattr(np, name)
+
+
+_unc_np = _UncertaintiesNumpy()
+
+# a counter name or number in an expression, but no attribute such as np.mean
+_TOKEN = re.compile(r'(?<![\w.])[0-9]*[a-zA-Z_][a-zA-Z0-9_]*')
+
+
+def eval_expression(expression, data, math_keys, ignore_keys=[], uncertainties=False):
+    """eval_expression
+
+    Evaluate an algebraic counter expression such as ``'(a-b)/mean(c)'``.
+    All names in the expression which are keys of ``data`` are replaced by
+    the according data, all ``math_keys`` (which are not in ``ignore_keys``)
+    by the according numpy function. Other names remain untouched.
+
+    Args:
+        expression (str): counter expression.
+        data (Mapping): data which provides the counters by their names, such
+            as a ``dict``, ``xarray.Dataset``, or ``numpy.recarray``.
+        math_keys (list[str]): names which are evaluated as numpy functions.
+        ignore_keys (list[str], optional): math keys which are not evaluated
+            as numpy functions.
+        uncertainties (bool, optional): use the functions of
+            ``uncertainties.unumpy`` for data with uncertainties. Defaults to
+            False.
+
+    Returns:
+        result (ndarray|float): result of the expression.
+
+    """
+    if isinstance(data, np.ndarray):
+        names = set(data.dtype.names or [])
+    elif isinstance(data, xr.Dataset):
+        # including coordinates, e.g. initial motor positions
+        names = set(data.variables)
+    else:
+        names = set(data.keys())
+    math_keys = set(math_keys) - set(ignore_keys)
+
+    def replace(match):
+        token = match.group()
+        if token in names:
+            return '_data[{!r}]'.format(token)
+        elif token in math_keys:
+            return '_np.' + token
+        return token
+
+    eval_string = _TOKEN.sub(replace, expression)
+    namespace = {'_data': data, '_np': _unc_np if uncertainties else np, 'np': np}
+    try:
+        return eval(eval_string, namespace)
+    except NameError as e:
+        raise NameError('Could not evaluate \'{:s}\': {:s}'.format(expression, str(e))) from e
+
+
+def data_to_dataset(data, dim='point'):
+    """data_to_dataset
+
+    Convert scan data into an ``xarray.Dataset``.
+
+    The data can be given as a structured ``numpy`` array, i.e. a list of
+    records as returned by e.g. ``xrayutilities``, a 0-d record of full arrays,
+    or as a ``dict`` of arrays. All arrays, whose first axis has the length of
+    the scan, i.e. the most common length of the first axes, share the
+    dimension ``dim``. Additional axes, e.g. of detector images, get their own
+    dimensions ``<name>_dim_<i>``. The ``dim`` coordinate enumerates the points
+    of the scan starting from 0.
+
+    Args:
+        data (ndarray|dict|xarray.Dataset): scan data.
+        dim (str, optional): name of the scan dimension. Defaults to 'point'.
+
+    Returns:
+        ds (xarray.Dataset): scan data.
+
+    """
+    if data is None or isinstance(data, xr.Dataset):
+        return data
+
+    if isinstance(data, np.ndarray):
+        if data.dtype.names is None:
+            raise TypeError('Data must be a structured numpy array!')
+        arrays = {name: np.asarray(data[name]) for name in data.dtype.names}
+    else:
+        arrays = {name: np.asarray(value) for name, value in data.items()}
+
+    lengths = [arr.shape[0] for arr in arrays.values() if arr.ndim > 0]
+    length = Counter(lengths).most_common(1)[0][0] if lengths else 0
+
+    data_vars = {}
+    for name, arr in arrays.items():
+        if arr.ndim == 0:
+            dims = ()
+        elif arr.shape[0] == length:
+            dims = (dim,) + tuple('{:s}_dim_{:d}'.format(name, i) for i in range(1, arr.ndim))
+        else:
+            dims = tuple('{:s}_dim_{:d}'.format(name, i) for i in range(arr.ndim))
+        data_vars[name] = (dims, arr)
+
+    coords = {}
+    if dim not in arrays:
+        coords[dim] = np.arange(length)
+    return xr.Dataset(data_vars, coords=coords)
