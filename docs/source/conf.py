@@ -64,6 +64,8 @@ source_suffix = ['.rst', '.md']
 # execute the example notebooks, as they are stored without outputs
 nb_execution_mode = "auto"
 nb_execution_timeout = 600
+# fail the build for errors in the example notebooks
+nb_execution_raise_on_error = True
 # execution_excludepatterns = ['*.ipynb']
 
 suppress_warnings = ['myst.mathjax']
