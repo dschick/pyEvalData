@@ -35,6 +35,7 @@ from uncertainties import unumpy
 
 from . import config
 from .helpers import bin_data, eval_expression, resolve_counter_name, traverse_counters
+from .result import Result
 
 __all__ = ['Evaluation', 'Scans', 'Sequence']
 
@@ -142,8 +143,8 @@ class Evaluation:
     There is also an interface to ``lmfit`` for easy batch-fitting.
 
     The results of the evaluation are returned as ``Scans`` and ``Sequence``
-    objects, which hold the evaluated data as ``xarray.Dataset`` and provide
-    methods for fitting and plotting.
+    objects, which are :class:`~pyEvalData.result.Result` containers of the evaluated
+    data and provide methods for fitting and plotting.
 
     Args:
         source (Source): raw data source.
@@ -350,6 +351,12 @@ class Evaluation:
         optional xgrid. If no xgrid is given, the x-axis data of the first scan
         in the list is used instead.
 
+        The edges of the bins are fixed by the grid, see
+        :func:`~pyEvalData.helpers.edges4grid`, and empty bins are removed.
+        The x-values are the mean x-values of the data in each bin and the
+        according grid points are returned as coordinate ``<xcol>_grid``,
+        which is also the dimension of the data.
+
         The counters of all scans are concatenated before binning. If errors
         are propagated or Poisson statistics are applied, the binning is done
         for the source counters and the counters of the clist are calculated
@@ -369,8 +376,8 @@ class Evaluation:
 
         Returns:
             xarray.Dataset: averages, standard deviations (``<counter>_std``),
-            and errors (``<counter>_err``) of all counters along the dimension
-            ``xcol``.
+            and errors (``<counter>_err``) of all counters and the ``xcol``
+            along the dimension ``<xcol>_grid``.
 
         """
         xcol, clist = self._get_xcol_clist(xcol, clist)
@@ -409,36 +416,34 @@ class Evaluation:
                     evaluated[col_name] = self._eval_points(col_string, source_data, length)
             for col_name, values in evaluated.items():
                 concat_data[col_name].append(values)
+            if i == 0 and len(xgrid) == 0:
+                # if no xgrid is given we use the x-data of the first scan instead
+                xgrid = evaluated[xcol]
 
         concat_data = {key: np.concatenate(values) for key, values in concat_data.items()}
         x_data = concat_data[xcol]
-        if len(xgrid) == 0:
-            # if no xgrid is given we use the x-data of the first scan instead
-            xgrid = self._eval_points(col_strings[col_names.index(xcol)], data_list[0],
-                                      data_list[0].sizes.get('point', 1))
 
         avg_data, std_data, err_data = {}, {}, {}
         if binning:
-            # the reduced grid are the mean x-values of all non-empty bins
-            xgrid_reduced, _, _, _, _, _, _, _, _ = bin_data(x_data, x_data, xgrid)
-            _, avg_data[xcol], _, err_data[xcol], _, std_data[xcol], _, _, _ = bin_data(
-                x_data, x_data, xgrid_reduced, statistic=bin_stat)
+            # the mean x-values in the bins and the grid points of non-empty bins
+            avg_data[xcol], x_grid, err_data[xcol], _, std_data[xcol], _, _, _, _ = bin_data(
+                x_data, x_data, xgrid)
             if propagate:
                 # propagate errors using the uncertainties package
                 unc_data_err = {}
                 unc_data_std = {}
                 for col in source_counters:
                     y, _, yerr, _, ystd, _, _, _, _ = bin_data(
-                        concat_data[col], x_data, xgrid_reduced, statistic=bin_stat)
+                        concat_data[col], x_data, xgrid, statistic=bin_stat)
                     # the uncertainty package cannot handle masked arrays
                     unc_data_std[col] = unumpy.uarray(np.array(y), np.array(ystd))
                     unc_data_err[col] = unumpy.uarray(np.array(y), np.array(yerr))
 
                 for col_name, col_string in zip(clist, resolved_counters[:-1]):
                     res_err = self._eval_uncertainties(col_string, unc_data_err,
-                                                       len(xgrid_reduced))
+                                                       len(x_grid))
                     res_std = self._eval_uncertainties(col_string, unc_data_std,
-                                                       len(xgrid_reduced))
+                                                       len(x_grid))
                     avg_data[col_name] = unumpy.nominal_values(res_err)
                     err_data[col_name] = unumpy.std_devs(res_err)
                     std_data[col_name] = unumpy.std_devs(res_std)
@@ -446,10 +451,11 @@ class Evaluation:
                 # no error propagation but averaging of individual scans
                 for col in clist:
                     avg_data[col], _, err_data[col], _, std_data[col], _, _, _, _ = bin_data(
-                        concat_data[col], x_data, xgrid_reduced, statistic=bin_stat)
+                        concat_data[col], x_data, xgrid, statistic=bin_stat)
         else:
             # no binning
             avg_data[xcol] = x_data
+            x_grid = x_data
             for col_name, col_string in zip(clist, resolved_counters[:-1]):
                 if propagate:
                     avg_data[col_name] = self._eval_points(col_string, concat_data, len(x_data))
@@ -459,19 +465,21 @@ class Evaluation:
                 err_data[col_name] = np.zeros_like(x_data)
                 std_data[col_name] = np.zeros_like(x_data)
 
+        grid = xcol + '_grid'
         coords = {
-            xcol: (xcol, avg_data[xcol]),
-            xcol + '_std': (xcol, std_data[xcol]),
-            xcol + '_err': (xcol, err_data[xcol]),
+            grid: (grid, x_grid),
+            xcol: (grid, avg_data[xcol]),
+            xcol + '_std': (grid, std_data[xcol]),
+            xcol + '_err': (grid, err_data[xcol]),
         }
         data_vars = {}
         for col_name in clist:
-            data_vars[col_name] = (xcol, avg_data[col_name])
-            data_vars[col_name + '_std'] = (xcol, std_data[col_name])
-            data_vars[col_name + '_err'] = (xcol, err_data[col_name])
+            data_vars[col_name] = (grid, avg_data[col_name])
+            data_vars[col_name + '_std'] = (grid, std_data[col_name])
+            data_vars[col_name + '_err'] = (grid, err_data[col_name])
 
-        name = self.source.name + ' #{0:04d}'.format(scan_list[0])
-        attrs = {'name': name, 'xcol': xcol, 'counters': clist,
+        title = self.source.name + ' #{0:04d}'.format(scan_list[0])
+        attrs = {'title': title, 'xcol': xcol, 'counters': clist,
                  'scan_list': np.asarray(scan_list), 'statistic_type': self.statistic_type,
                  'propagate_errors': int(self.propagate_errors)}
         return xr.Dataset(data_vars, coords=coords, attrs=attrs)
@@ -511,7 +519,7 @@ class Evaluation:
         for suffix in ['', '_std', '_err']:
             arrays = [ds[counter + suffix].values for counter in counters]
             results.append(np.rec.fromarrays(arrays, names=counters))
-        return results[0], results[1], results[2], ds.attrs['name']
+        return results[0], results[1], results[2], ds.attrs['title']
 
     def scans(self, scan_list, xgrid=[], yerr='std', xerr='std', norm2one=False, binning=True,
               xcol=None, clist=None):
@@ -544,12 +552,13 @@ class Evaluation:
         binned = self.bin_scans(scan_list, xgrid=xgrid, binning=binning, xcol=xcol,
                                 clist=clist)
         xcol = binned.attrs['xcol']
+        grid = xcol + '_grid'
         counters = binned.attrs['counters']
         x_data = binned[xcol].values
 
-        coords = {xcol: (xcol, x_data)}
+        coords = {grid: (grid, binned[grid].values), xcol: (grid, x_data)}
         if xerr in ['std', 'err']:
-            coords[xcol + '_err'] = (xcol, binned[xcol + '_' + xerr].values)
+            coords[xcol + '_err'] = (grid, binned[xcol + '_' + xerr].values)
 
         data_vars = {}
         for counter in counters:
@@ -561,9 +570,9 @@ class Evaluation:
                 y = y / norm
                 if err is not None:
                     err = err / norm
-            data_vars[counter] = (xcol, y)
+            data_vars[counter] = (grid, y)
             if err is not None:
-                data_vars[counter + '_err'] = (xcol, err)
+                data_vars[counter + '_err'] = (grid, err)
 
         attrs = dict(binned.attrs, yerr=yerr, xerr=xerr, norm2one=int(norm2one))
         return Scans(xr.Dataset(data_vars, coords=coords, attrs=attrs))
@@ -581,7 +590,8 @@ class Evaluation:
                 list/tuple[list[int],
                 int/str]]): sequence of scan lists and parameters.
             xgrid (ndarray, optional): grid to bin the data to - default is
-                empty so use the x-axis of the first scan.
+                empty so use the x-axis of the first scan of the sequence for
+                all elements.
             yerr (str, optional): type of the errors in y: [err, std, none].
                 Defaults to 'std'.
             xerr (str, optional): type of the errors in x: [err, std, none].
@@ -609,6 +619,11 @@ class Evaluation:
         label_texts = kwargs.pop('label_texts', None)
         if len(kwargs) > 0:
             raise TypeError('Unexpected keyword arguments: {:s}'.format(str(list(kwargs))))
+
+        if binning and len(xgrid) == 0:
+            # the first scan of the sequence defines the grid of all elements
+            xgrid = self.scans([scan_sequence[0][0][0]], binning=False, xcol=xcol,
+                               clist=clist).x2plot
 
         scans_list = []
         parameters = []
@@ -789,7 +804,9 @@ class Evaluation:
         if not skip_plot:
             sequence.plot(fmt=fmt, plot_separate=plot_separate, show_single=show_single,
                           **kwargs)
-            _apply_legacy_plot_kwargs(legacy_opts)
+            if not show_single:
+                # the single figures are already shown
+                _apply_legacy_plot_kwargs(legacy_opts)
 
         return sequence.legacy_data, sequence.parameters, sequence.names, sequence.label_texts
 
@@ -897,7 +914,9 @@ class Evaluation:
         if not skip_plot:
             sequence.plot(fmt=fmt, plot_separate=plot_separate, show_single=show_single,
                           offset_t0=offset_t0, **kwargs)
-            _apply_legacy_plot_kwargs(legacy_opts)
+            if not show_single:
+                # the single figures are already shown
+                _apply_legacy_plot_kwargs(legacy_opts)
 
         return sequence.legacy_fit_results, sequence.parameters, sequence.legacy_data
 
@@ -906,7 +925,7 @@ class Evaluation:
         """export_scan_sequence
 
         Legacy method (< v2.0.0) to export the data of each element of a scan
-        sequence as individual text file. Use ``sequence().data`` and the
+        sequence as individual text file. Use ``sequence().to_xarray()`` and the
         export methods of ``xarray``, e.g. ``to_netcdf()`` or
         ``to_dataframe().to_csv()``, instead.
 
@@ -959,14 +978,15 @@ def _legacy_label_texts(scan_sequence, sequence_type):
     return label_texts
 
 
-class Scans:
+class Scans(Result):
     """Scans
 
-    This class holds the evaluated data of a list of scans for a given set of
-    counters as ``xarray.Dataset`` in the attribute ``data``. The dimension of
-    the data is the ``xcol``. The errors of the counters are stored as
-    ``<counter>_err`` data variables and the error of the ``xcol`` as
-    ``<xcol>_err`` coordinate.
+    This :class:`~pyEvalData.result.Result` holds the evaluated data of a list
+    of scans for a given set of counters, which are accessed by their names,
+    e.g. ``scans['abs_mag']``. The errors of the counters are stored as
+    ``<counter>_err``. The coordinates are the mean x-values ``<xcol>`` of the
+    bins, their errors ``<xcol>_err``, and the grid points ``<xcol>_grid`` of
+    the bins, which is the dimension of the data.
 
     The `Scans` objects have no access to their parent `Evaluation` objects
     and are solely meant as containers for storing, fitting, and plotting
@@ -974,56 +994,57 @@ class Scans:
     itself, so they can be chained.
 
     Args:
-        data (xarray.Dataset): evaluated data.
+        dataset (xarray.Dataset): evaluated data.
 
     Attributes:
-        data (xarray.Dataset): evaluated data.
-        fit_result (xarray.Dataset): fit results with the dimension
-            ``counter`` and the variables ``<parameter>``, ``<parameter>_err``,
-            ``chisqr``, ``redchi``, ``com``, ``sum``, ``integral``, and ``fit``
-            which holds the ``lmfit.model.ModelResult``.
+        fit_result (Result): fit results with the dimension ``counter`` and
+            the entries ``<parameter>``, ``<parameter>_err``, ``chisqr``,
+            ``redchi``, ``com``, ``sum``, ``integral``, and ``fit``, which holds
+            the ``lmfit.model.ModelResult``.
 
     """
 
-    def __init__(self, data):
+    def __init__(self, dataset):
+        super().__init__(dataset=dataset)
         self.log = logging.getLogger(__name__)
-        self.data = data
         self._fit_result = None
-
-    def __repr__(self):
-        return 'Scans: {:s}\n{:s}'.format(self.name, repr(self.data))
 
     @property
     def name(self):
-        """str: name of the data set."""
-        return self.data.attrs.get('name', '')
+        """str: name of the data set, alias of the title."""
+        return self.title
 
     @property
     def xcol(self):
         """str: name of the x-axis."""
-        return self.data.attrs['xcol']
+        return self.attrs['xcol']
+
+    @property
+    def grid(self):
+        """str: name of the grid coordinate and dimension of the data."""
+        return self.xcol + '_grid'
 
     @property
     def clist(self):
         """list[str]: evaluated counters."""
-        return list(self.data.attrs['counters'])
+        return list(self.attrs['counters'])
 
     @property
     def x2plot(self):
         """ndarray: x-data."""
-        return self.data[self.xcol].values
+        return self._ds[self.xcol].values
 
     @property
     def xerr2plot(self):
         """ndarray: x-errors or None."""
         name = self.xcol + '_err'
-        return self.data[name].values if name in self.data.coords else None
+        return self._ds[name].values if name in self._ds.coords else None
 
     @property
     def y2plot(self):
         """OrderedDict: y-data of all counters."""
         return collections.OrderedDict(
-            (counter, self.data[counter].values) for counter in self.clist)
+            (counter, self._ds[counter].values) for counter in self.clist)
 
     @property
     def yerr2plot(self):
@@ -1031,7 +1052,7 @@ class Scans:
         res = collections.OrderedDict()
         for counter in self.clist:
             name = counter + '_err'
-            res[counter] = self.data[name].values if name in self.data else None
+            res[counter] = self._ds[name].values if name in self._ds else None
         return res
 
     def fit(self, mod, pars, select='', report=0, weights=False, fit_method='leastsq',
@@ -1075,7 +1096,7 @@ class Scans:
                         _pars[pname].value = value
 
             x2plot = self.x2plot
-            y2plot = self.data[counter].values
+            y2plot = self._ds[counter].values
             yerr2plot = self.yerr2plot[counter]
             xerr2plot = self.xerr2plot
             if yerr2plot is None:
@@ -1107,7 +1128,8 @@ class Scans:
             res['fit'] = out
             results.append(res)
 
-        self.fit_result = _fit_results_to_dataset(clist, results)
+        self.fit_result = Result('fit result: ' + self.title,
+                                 dataset=_fit_results_to_dataset(clist, results))
 
         if report == 1:
             self.print_fit_report(full=False)
@@ -1172,17 +1194,17 @@ class Scans:
             offset_x = 0
             if has_fit and offset_t0:
                 try:
-                    offset_x = float(self.fit_result['t0'].sel(counter=counter))
+                    offset_x = float(self._fit_result._ds['t0'].sel(counter=counter))
                 except KeyError:
                     self.log.warning('No parameter \'t0\' present in model!')
 
-            plot = plt.errorbar(self.x2plot-offset_x, self.data[counter].values, fmt=fmt,
+            plot = plt.errorbar(self.x2plot-offset_x, self._ds[counter].values, fmt=fmt,
                                 label=lt, xerr=_abs_err(self.xerr2plot),
                                 yerr=_abs_err(self.yerr2plot[counter]), **kwargs)
 
             if has_fit:
                 x_fit = np.linspace(np.nanmin(self.x2plot), np.nanmax(self.x2plot), 10000)
-                fit = self.fit_result['fit'].sel(counter=counter).item()
+                fit = self._fit_result._ds['fit'].sel(counter=counter).item()
                 plt.plot(x_fit-offset_x, fit.eval(x=x_fit), '-', lw=2, alpha=1,
                          color=plot[0].get_color())
 
@@ -1204,7 +1226,7 @@ class Scans:
         """
         if self.fit_result is None:
             return
-        _print_fit_tables(self.fit_result, ['counter'], full=full)
+        _print_fit_tables(self.fit_result._ds, ['counter'], full=full)
 
     @property
     def fit_result(self):
@@ -1226,15 +1248,16 @@ class Scans:
         return _legacy_fit_dict(self.fit_result)
 
 
-class Sequence:
+class Sequence(Result):
     """Sequence
 
-    This class holds the evaluated data of a sequence of scan lists and
-    parameters for a given set of counters. The data of all elements is
-    available as ``xarray.Dataset`` with the dimensions ``sequence`` and
-    ``xcol`` in the attribute ``data``. The coordinate ``sequence`` holds the
-    parameters, ``index`` enumerates the elements, and ``label`` and ``name``
-    hold the labels and names of the elements.
+    This :class:`~pyEvalData.result.Result` holds the evaluated data of a
+    sequence of scan lists and parameters for a given set of counters. The
+    data of all elements have the dimensions ``sequence`` and ``<xcol>_grid``,
+    the mean x-values ``<xcol>`` are a 2D coordinate. The coordinate
+    ``sequence`` holds the parameters, ``index`` enumerates the elements, and
+    ``label`` and ``name`` hold the labels and names of the elements. The
+    `Scans` of the elements are available as ``scans_list``.
 
     The `Sequence` objects have no access to their parent `Evaluation`
     objects and are solely meant as containers for storing, fitting, and
@@ -1268,14 +1291,7 @@ class Sequence:
         else:
             self.label_texts = ['#{:02d}'.format(i+1) for i in range(len(self.parameters))]
 
-    def __repr__(self):
-        return 'Sequence:\n{:s}'.format(repr(self.data))
-
-    def __len__(self):
-        return len(self.scans_list)
-
-    def __getitem__(self, index):
-        return self.scans_list[index]
+        super().__init__(dataset=self._combine())
 
     @property
     def xcol(self):
@@ -1298,25 +1314,22 @@ class Sequence:
                 'label': ('sequence', self.label_texts),
                 'name': ('sequence', self.names)}
 
-    @property
-    def data(self):
-        """xarray.Dataset: data of all elements along the dimension
-        ``sequence``.
+    def _combine(self):
+        """Combine the data of all elements along the dimension ``sequence``.
 
-        If all elements share the same x-axis, the second dimension is the
-        ``xcol``. Otherwise, e.g. if the binning results in slightly different
-        x-values, the second dimension is ``point`` and the ``xcol`` becomes a
-        2D coordinate. Elements with less points are padded with ``NaN``.
+        The elements are aligned by their grid points, missing bins are padded
+        with ``NaN``. If the grids are not unique, e.g. without binning, the
+        elements are aligned by their index along the dimension ``point``.
         """
-        datasets = [scans.data for scans in self.scans_list]
-        xcol = self.xcol
-        x_ref = datasets[0][xcol].values
-        if not all(np.array_equal(ds[xcol].values, x_ref) for ds in datasets[1:]):
-            datasets = [ds.swap_dims({xcol: 'point'})
-                        .assign_coords(point=np.arange(ds.sizes[xcol])) for ds in datasets]
+        datasets = [scans._ds for scans in self.scans_list]
+        grid = self.scans_list[0].grid
+        if not all(ds.indexes[grid].is_unique for ds in datasets):
+            datasets = [ds.swap_dims({grid: 'point'})
+                        .assign_coords(point=np.arange(ds.sizes[grid])) for ds in datasets]
         ds = xr.concat(datasets, dim='sequence', join='outer', coords='different',
                        compat='equals', combine_attrs='drop_conflicts')
         ds.attrs.pop('scan_list', None)
+        ds.attrs['title'] = 'sequence: ' + ', '.join(str(label) for label in self.label_texts)
         return ds.assign_coords(self._sequence_coords())
 
     @property
@@ -1370,7 +1383,7 @@ class Sequence:
                       report=0, weights=weights, fit_method=fit_method, nan_policy=nan_policy,
                       start_values=start_values)
             if last_res_as_par:
-                res = scans.fit_result
+                res = scans.fit_result._ds
                 start_values = {
                     counter: {pname: float(res[pname].sel(counter=counter))
                               for pname in res['fit'].sel(counter=counter).item().params}
@@ -1385,19 +1398,21 @@ class Sequence:
 
     @property
     def fit_result(self):
-        """xarray.Dataset: fit results of all elements along the dimensions
+        """Result: fit results of all elements along the dimensions
         ``sequence`` and ``counter``, see ``Scans.fit_result``."""
         results = [scans._fit_result for scans in self.scans_list]
         if any(res is None for res in results):
             self.log.warning('No fit result available.\n'
                              'Call .fit() method in advance.')
             return None
-        ds = xr.concat(results, dim='sequence', join='outer')
-        return ds.assign_coords(self._sequence_coords())
+        ds = xr.concat([res._ds for res in results], dim='sequence', join='outer',
+                       combine_attrs='drop')
+        return Result('fit result: ' + self.title,
+                      dataset=ds.assign_coords(self._sequence_coords()))
 
     @property
     def fit_results(self):
-        """xarray.Dataset: alias of ``fit_result``."""
+        """Result: alias of ``fit_result``."""
         return self.fit_result
 
     @property
@@ -1452,7 +1467,7 @@ class Sequence:
         res = self.fit_result
         if res is None:
             return
-        _print_fit_tables(res, ['label', 'counter'], full=full)
+        _print_fit_tables(res._ds, ['label', 'counter'], full=full)
 
 
 def _fit_results_to_dataset(counters, results):
@@ -1499,9 +1514,10 @@ def _print_fit_tables(res, index, full=False):
 
 
 def _legacy_fit_dict(res):
-    """Convert a fit result dataset to the legacy (< v2.0.0) fit result dict."""
+    """Convert a fit result to the legacy (< v2.0.0) fit result dict."""
     if res is None:
         return None
+    res = res._ds
     legacy = {}
     pnames = _param_names(res)
     for counter in res['counter'].values:

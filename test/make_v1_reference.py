@@ -33,30 +33,29 @@ CDEF = {
 }
 
 # name: (scan_list, clist, kwargs for plot_scans, attributes of Evaluation)
+# Without an xgrid the first scan defines the grid. v1 binned the data twice for a
+# given xgrid (#2 of the v2 discussion), so only cases without xgrid are compared.
 SCANS_CASES = {
     'single_nobin': ([1], ['abs_mag'], {}, {}),
-    'single_grid': ([1], ['abs_mag'], {'xgrid': np.r_[-10:50:1]}, {}),
-    'avg_prop': ([1, 2, 3, 4, 5, 6], ['abs_mag'], {'xgrid': np.r_[-10:50:0.1]}, {}),
-    'avg_noprop': ([1, 2, 3, 4, 5, 6], ['abs_mag'], {'xgrid': np.r_[-10:50:0.1]},
-                   {'propagate_errors': False}),
-    'poisson': ([1, 2], ['Pumped', 'Unpumped/Pumped'], {'xgrid': np.r_[-10:50:5]},
-                {'statistic_type': 'poisson'}),
+    'avg_prop': ([1, 2, 3, 4, 5, 6], ['abs_mag'], {}, {}),
+    'avg_noprop': ([1, 2, 3, 4, 5, 6], ['abs_mag'], {}, {'propagate_errors': False}),
+    'poisson': ([1, 2], ['Pumped', 'Unpumped/Pumped'], {}, {'statistic_type': 'poisson'}),
     'norm2one_err': ([1, 2], ['abs_mag', 'Unpumped'],
-                     {'xgrid': np.r_[-10:50:2], 'norm2one': True, 'yerr': 'err',
-                      'xerr': 'err'}, {'t0': 0}),
-    'multi': ([3, 4], ['Pumped-PumpedM', 'Unpumped', 'rel_mag'],
-              {'xgrid': np.r_[-5:20:0.5]}, {}),
+                     {'norm2one': True, 'yerr': 'err', 'xerr': 'err'}, {'t0': 0}),
+    'multi': ([3, 4], ['Pumped-PumpedM', 'Unpumped', 'rel_mag'], {}, {}),
     # v1 cannot apply numpy functions to propagated errors (uncertainties)
     'math_noprop': ([3, 4], ['sqrt(abs(Pumped))', 'exp(Unpumped/max(Unpumped))'],
-                    {'xgrid': np.r_[-5:20:0.5]}, {'propagate_errors': False}),
+                    {}, {'propagate_errors': False}),
     # v1 fails for binning=False with more than one scan
     'nobinning': ([1], ['abs_mag'], {'binning': False}, {}),
-    'filter': ([1, 2], ['abs_mag'], {'xgrid': np.r_[-10:50:1]},
-               {'apply_data_filter': True, 'data_filters': ['delay > 0', 'Pumped > 0']}),
-    'xcol_expr': ([2], ['abs_mag'], {'xgrid': np.r_[-20:100:4]}, {'xcol': 'delay*2'}),
+    # filters which keep the two binning passes of v1 identical
+    'filter': ([1, 2], ['abs_mag'], {},
+               {'apply_data_filter': True, 'data_filters': ['delay > 0', 'Unpumped > 0']}),
+    'xcol_expr': ([2, 3], ['abs_mag'], {}, {'xcol': 'delay*2'}),
 }
 
-SEQUENCE = [([1], 'a'), ([2, 3], 'b'), ([4, 5, 6], 'c')]
+# the first scan of all elements is the same, so v1 used the same grid for all
+SEQUENCE = [([1], 'a'), ([1, 2], 'b'), ([1, 2, 3], 'c')]
 
 
 def new_eval(source, attrs):
@@ -89,7 +88,7 @@ def main(out_file):
         ev = new_eval(spec, {})
         ev.clist = ['abs_mag', 'Unpumped']
         seq_data, parameters, names, labels = ev.plot_scan_sequence(
-            SEQUENCE, xgrid=np.r_[-10:50:0.5], skip_plot=True, sequence_type='text')
+            SEQUENCE, skip_plot=True, sequence_type='text')
         for key, values in seq_data.items():
             for i, value in enumerate(values):
                 ref[f'sequence/{key}/{i}'] = value
@@ -105,8 +104,7 @@ def main(out_file):
         pars.add('offset', value=0.002)
         ev.clist = ['abs_mag']
         res, parameters, _ = ev.fit_scan_sequence(
-            SEQUENCE, mod, pars, xgrid=np.r_[-10:50:0.5], select='x2plot < 40',
-            sequence_type='text')
+            SEQUENCE, mod, pars, select='x2plot < 40', sequence_type='text')
         for key in ['mu', 'tau', 'A', 'offset', 'muErr', 'tauErr', 'AErr', 'offsetErr',
                     'chisqr', 'redchi', 'CoM', 'int']:
             ref[f'fit/abs_mag/{key}'] = np.asarray(res['abs_mag'][key], dtype=float)

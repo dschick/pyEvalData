@@ -31,8 +31,9 @@ ev.xcol = 'motor1'
 ev.clist = ['ct1', 'ct2', 'ct1/ct2']
 # average, bin, and plot scans 1-3
 scans = ev.scans([1, 2, 3], xgrid=np.r_[0:10:0.1]).plot()
-# the evaluated data as xarray.Dataset
-scans.data
+# the evaluated data as numpy arrays and as xarray.Dataset
+scans['ct1/ct2'], scans['ct1/ct2_err'], scans['motor1']
+scans.to_xarray()
 ```
 
 Please follow the [user guide](https://pyevaldata.readthedocs.io/en/latest/user_guide.html)
