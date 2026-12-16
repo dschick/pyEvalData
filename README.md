@@ -12,10 +12,11 @@ raw data from different sources such as
 [NeXus](https://www.nexusformat.org/) files which are common data formats at
 synchrotrons, FELs, as well as in a growing number of laboratories. The
 evaluation provides common functionalities such as binning, error calculation,
-and advanced data manipulation via algebraic expressions as well as pre- and
-post-data-filters. Furthermore, advanced wrapper functions allow for plotting
-and fitting sequences of one or multiple scans in dependence of an external
-parameter.
+and advanced data manipulation via algebraic expressions as well as data
+filters. Furthermore, advanced wrapper functions allow for plotting and fitting
+sequences of one or multiple scans in dependence of an external parameter.
+The raw and evaluated data are available as [xarray](https://docs.xarray.dev)
+`Dataset` for easy selection, plotting, and export.
 
 A minimal code example would look like this:
 
@@ -34,7 +35,14 @@ scans = ev.scans([1, 2, 3], xgrid=np.r_[0:10:0.1]).plot()
 # the evaluated data as numpy arrays and as xarray.Dataset
 scans['ct1/ct2'], scans['ct1/ct2_err'], scans['motor1']
 scans.to_xarray()
+# evaluate and fit a temperature series of scans
+seq = ev.sequence([([1, 2, 3], 10), ([4, 5], 20)], label_format='{:d} K')
+seq.fit(model, parameters).plot()
+seq.fit_result  # table of all fit parameters with errors
 ```
+
+Users of version 1.x should read the
+[migration guide](https://pyevaldata.readthedocs.io/en/latest/migration.html).
 
 Please follow the [user guide](https://pyevaldata.readthedocs.io/en/latest/user_guide.html)
 and [examples](https://pyevaldata.readthedocs.io/en/latest/examples.html) for
@@ -44,19 +52,19 @@ your first steps with `pyEvalData`.
 
 - reading of several pre-defined raw data formats
   * [spec](https://certif.com/content/spec/)
-  * [hdf5](https://www.hdfgroup.org/solutions/hdf5/)
-  * [NeXus](https://www.nexusformat.org/)
-  * user-defined text files
-  * camera images (Dectris Pilatus, Princeton MTE, Greateyes, ...)
-  * composite sources
+  * [Sardana](https://sardana-controls.org/) [NeXus](https://www.nexusformat.org/)
+  * [hdf5](https://www.hdfgroup.org/solutions/hdf5/) files of the PAL-XFEL
+- optional caching of the raw data in a compressed NeXus file
 - easy implementation of new raw-data formats using an `interface class`
-- raw and evaluated data as [xarray](https://docs.xarray.dev) `Dataset` for
-  easy selection, plotting, and export
-- common methods for plotting and fitting of experimental data, including:
-  * data binning
-  * error calculation
+- raw data as [xarray](https://docs.xarray.dev) `Dataset` for easy selection,
+  plotting, and export
+- evaluation of single scans, lists of scans, and scan sequences, including:
   * data manipulation via algebraic expressions
-  * common data pre- and post-filters
+  * data filters
+  * averaging and binning onto a grid
+  * error calculation and propagation, Poisson statistics
+  * plotting and fitting via [lmfit](https://lmfit.github.io/lmfit-py/)
+- results as `Result` containers with conversion to xarray `Dataset`
 
 ## Installation
 
@@ -83,12 +91,16 @@ Optionally, you can also let pip install directly from the repository:
 
     $ pip install git+https://github.com/dschick/pyEvalData.git
 
-You can have the following optional installations to enable unit tests, as well
-as building the documentation:
+To build the documentation, install the optional dependencies:
 
-    $ pip install pyEvalData[testing]
-    $ pip install pyEvalData[documentation]
-    
+    $ pip install pyEvalData[docs]
+
+For development, we use [uv](https://docs.astral.sh/uv/). The test and lint
+dependencies are installed and the tests are run by
+
+    $ uv sync --group test --group lint
+    $ uv run pytest
+
 ## Contribute & Support
 
 If you are having issues please let us know via the
