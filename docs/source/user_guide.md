@@ -21,7 +21,7 @@ also be run locally as `jupyter` notebooks. More details can be found in the
 The following figure illustrates the main components of the `pyEvalData` module
 and their interactions.
 
-![Concept](./_static/concept.png)
+![Concept](./_static/concept.svg)
 
 ### Raw Data
 
@@ -50,10 +50,22 @@ The scan meta information and possibly also the scan data are stored in a
 `Source` and `Evaluation` classes. All `Scan` objects of a raw data source are
 stored in the `scan_dict` attribute of the `Source` object.
 
-The `pyEvalData` modules provides several build-in `Source` classes, e.g. for 
-[spec](https://certif.com/content/spec/),
-[hdf5](https://www.hdfgroup.org/solutions/hdf5/), and
-[NeXus](https://www.nexusformat.org/) files. It can be easily extended by the
+The data of a scan is an [`xarray.Dataset`](https://docs.xarray.dev) with the
+dimension `point` for the points of the scan. Multidimensional data, such as
+detector images, have additional dimensions `<name>_dim_<i>`. The initial motor
+positions are scalar coordinates of the data. The data of multiple scans can be
+combined to a single dataset with the additional dimension `scan`:
+
+```python
+data, meta = source.get_scan_data(1)
+data = source.get_scan_list_dataset([1, 2, 3])
+data.plot.scatter(x='delay', y='counter1', hue='scan')
+```
+
+The `pyEvalData` modules provides several build-in `Source` classes for
+[spec](https://certif.com/content/spec/) files, NeXus files written by
+[Sardana](https://sardana-controls.org/), and
+[hdf5](https://www.hdfgroup.org/solutions/hdf5/) files of the PAL-XFEL. It can be easily extended by the
 user as explained in the
 [write your own `Source` section](#write-your-own-source).
 It is highly appreciated if new `Source` plugins are shared with the community.
@@ -84,10 +96,11 @@ available meta information and raw data, it allows for defining additional
 `counters` by user-defined algebraic expression, which can also handle nested
 expressions. 
 
-Variable injection of pre- and post-filter for the raw and evaluated data,
-respectively, enables to simplify common procedures such as outlier removal,
-offset removal, or normalization. In a future release, the filters will be
-provided as dedicated objects inheriting from a base `Filter` class. It will be
+Data filters, given as evaluatable statements such as `'delay > 0'`, select
+the points of the raw data before the evaluation, e.g. for outlier removal.
+In a future release, the filters will be provided as dedicated objects
+inheriting from a base `Filter` class, also for post-filters of the evaluated
+data. It will be
 possible to concatenate multiple filters and again a set of common filters will
 be available in the `pyEvalData` module, while adding new user-defined filters
 is explained in the [write your own `Filter` section](#write-your-own-filter).
@@ -96,11 +109,15 @@ Further features of the `Evaluation` is to handle the *averaging* of multiple
 scans. Here, the case of multiple datasets with different $x$-grids is a very
 common but yet complex scenario. The `Evaluation` class will **never**
 interpolate any data, because one should avoid the *generation* of data-points.
-Instead, the data will be always *binned* onto an automatically-generated or
-user-defined $x$-grid. The underlying algorithm take also care of the correct
-error-calculations and can handle error-propagation as well as
-[Possion statistics](https://en.wikipedia.org/wiki/Poisson_distribution)
-as required for 
+Instead, the data will be always *binned* onto a user-defined $x$-grid or, if
+no grid is given, onto the $x$-values of the first scan. The edges of the bins
+are in the middle between neighboring grid points and all points of all scans
+within a bin are averaged. The returned $x$-values are the mean $x$-values in
+each bin, while the according grid points are given as `<xcol>_grid`. The
+underlying algorithm take also care of the correct error-calculations and can
+handle error-propagation as well as
+[Poisson statistics](https://en.wikipedia.org/wiki/Poisson_distribution)
+as required for
 [single-photon-counting](https://en.wikipedia.org/wiki/Photon_counting) data.
 
 Finally, the evaluated data can be easily plotted as well as fitted based on
@@ -109,6 +126,39 @@ the [`matplotlib`](https://matplotlib.org/) and
 is easily possible to do the plotting and fitting for a sequence of one or
 multiple scans in dependence of an external parameter, such as a temperature
 series or alike.
+
+```python
+ev = ped.Evaluation(source)
+ev.cdef['rel'] = 'counter1/counter2'  # define a new counter
+ev.xcol = 'delay'
+ev.clist = ['rel']
+# average and bin scans 1-3 onto a grid and fit them
+scans = ev.scans([1, 2, 3], xgrid=np.r_[-5:20:0.1])
+scans.fit(model, parameters).plot()
+# a temperature series of scans
+seq = ev.sequence([([1, 2, 3], 10), ([4, 5], 20)], label_format='{:d} K')
+seq.fit(model, parameters).plot()
+```
+
+### Results
+
+The evaluation returns `Scans` and `Sequence` objects, which are `Result`
+containers. Their data and coordinates are accessed by name as `numpy` arrays,
+e.g. `scans['rel']`, `scans['rel_err']`, `scans['delay']`, or
+`scans.delay_grid`. Printing a result or showing it in a Jupyter notebook lists
+all entries with their dimensions. The fit results are a `FitResult`, which is
+shown as table of all fit parameters with their errors.
+
+For further processing, every result can be converted to an
+[`xarray.Dataset`](https://docs.xarray.dev), which provides powerful selection,
+plotting, and export functionalities:
+
+```python
+ds = seq.to_xarray()
+ds['rel'].plot(x='delay_grid', y='sequence')  # 2D plot of the sequence
+ds.to_netcdf('sequence.nc')  # export to a NetCDF/hdf5 file
+seq.fit_result.to_xarray().drop_vars('fit').to_dataframe().to_csv('fits.csv')
+```
 
 ## Write your own `Source`
 
@@ -146,12 +196,12 @@ class MyDataSource(ped.io.Source):
                                header=rs.header,
                                init_mopo=rs.init_motor_pos)
             # store the scan in the scan_dict
-            self.scan_dict[spec_scan.nr] = scan
+            self.scan_dict[scan.number] = scan
 
             # check if the data needs to be read as well, if not it will be
             # read on demand later
             if self.read_all_data:
-                self.read_scan_data(self.scan_dict[spec_scan.nr])
+                self.read_scan_data(scan)
 
     def read_raw_scan_data(self, scan):
         """read_raw_scan_data
@@ -164,7 +214,8 @@ class MyDataSource(ped.io.Source):
         """
         # read the actual data
         raw_scan_data = read_my_raw_scan_data(scan.number)
-        # set the data of the scan object
+        # set the data of the scan object, which can be a dict of arrays,
+        # a structured numpy array, or an xarray.Dataset
         scan.data = raw_scan_data
 
 ```

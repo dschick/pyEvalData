@@ -9,6 +9,7 @@
     Download from PyPI <https://pypi.org/project/pyEvalData>
     User Guide <user_guide>
     Migration to v2.0 <migration>
+    Changelog <changelog>
     Examples <examples>
     API Documentation <api>
 ```
