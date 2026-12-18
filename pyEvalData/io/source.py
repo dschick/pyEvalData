@@ -26,6 +26,7 @@ import logging
 import os.path as path
 
 import nexusformat.nexus as nxs
+import numpy as np
 import xarray as xr
 
 from .. import config
@@ -185,12 +186,15 @@ class Source(object):
         for the included scan.
 
         Args:
-            scan_number_list (list[int], optional): explicit list of scans.
+            scan_number_list (int, list[int] or numpy.ndarray, optional):
+              Scan number or one-dimensional collection of scan numbers.
               Defaults to an empty list.
 
         """
 
-        if not isinstance(scan_number_list, list):
+        if isinstance(scan_number_list, np.ndarray) and scan_number_list.ndim == 1:
+            scan_number_list = scan_number_list.tolist()
+        elif not isinstance(scan_number_list, list):
             scan_number_list = [int(scan_number_list)]
 
         last_scan_number = self.get_last_scan_number()
