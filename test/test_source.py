@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+import numpy as np
 import pytest
 
 
@@ -14,3 +15,9 @@ def test_source(mysource, sname, scan_num, scan_delay, request):
     assert s.name == sname
     assert s.get_scan(scan_num).meta['number'] == scan_num
     assert s.get_scan(scan_num).data['delay'][0] == pytest.approx(scan_delay)
+
+
+def test_scan_list_numpy_array(source_spec, monkeypatch):
+    monkeypatch.setattr(source_spec, 'update_before_read', True)
+    scans = source_spec.get_scan_list(np.array([1, 1]), read_data=False)
+    assert [scan.meta['number'] for scan in scans] == [1, 1]
